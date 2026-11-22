@@ -311,6 +311,31 @@ if (firstId) {
   }
 }
 
+// ---- 6d. Responses 风格 tools（扁平结构）不应报 Tool function cannot empty ----
+{
+  const flatTools = [
+    {
+      type: 'function',
+      name: 'get_weather',
+      description: '查询天气',
+      parameters: { type: 'object', properties: { city: { type: 'string' } } },
+    },
+  ];
+  const r = await post('/v1/responses', { input: '查询上海天气', tools: flatTools }, auth());
+  if (r.status === 200) {
+    ok('Responses 扁平格式 tools', `status=${r.json?.status}`);
+  } else {
+    bad('Responses 扁平格式 tools', r.text.slice(0, 200));
+  }
+}
+
+// ---- 6e. 内置工具（非 function 类型）应透传不报错 ----
+{
+  const r = await post('/v1/responses', { input: '你好', tools: [{ type: 'web_search_preview' }] }, auth());
+  if (r.status === 200) ok('内置工具透传', `status=${r.json?.status}`);
+  else bad('内置工具透传', r.text.slice(0, 200));
+}
+
 // ---- 汇总 ----
 console.log('');
 console.log(`  通过 ${pass} 项，失败 ${fail} 项`);

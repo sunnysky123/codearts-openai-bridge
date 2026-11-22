@@ -110,6 +110,50 @@ function parseJsonSafe(text) {
   }
 }
 
+/** 上游只接受 Chat Completions 的 tools 结构：{ type:'function', function:{...} } */
+export function normalizeTools(tools) {
+  if (!Array.isArray(tools)) return [];
+  const out = [];
+  for (const tool of tools) {
+    if (!tool || typeof tool !== 'object') continue;
+    const type = tool.type || 'function';
+
+    if (type !== 'function') {
+      // 内置工具（web_search_preview 等）原样透传
+      out.push(tool);
+      continue;
+    }
+
+    // 已经是 Chat Completions 结构
+    if (tool.function && typeof tool.function === 'object') {
+      if (!tool.function.name) continue; // 空 function 会被上游拒绝
+      out.push(tool);
+      continue;
+    }
+
+    // Responses 风格：name/description/parameters 在顶层，需要包一层 function
+    if (!tool.name) continue;
+    const fn = { name: tool.name };
+    if (tool.description != null) fn.description = tool.description;
+    if (tool.parameters != null) fn.parameters = tool.parameters;
+    else fn.parameters = { type: 'object', properties: {} };
+    if (tool.strict != null) fn.strict = tool.strict;
+    out.push({ type: 'function', function: fn });
+  }
+  return out;
+}
+
+/** tool_choice 在两种 API 里结构一致，但函数名可能写成 {name} 而非 {function:{name}} */
+export function normalizeToolChoice(choice) {
+  if (choice == null || typeof choice === 'string') return choice;
+  if (typeof choice !== 'object') return undefined;
+  if (choice.type === 'function' && choice.function) return choice;
+  if (choice.type === 'function' && choice.name) {
+    return { type: 'function', function: { name: choice.name } };
+  }
+  return choice;
+}
+
 /** 上游把部分业务错误包在 200 里，需要单独识别 */
 function detectBusinessError(json) {
   if (!json || typeof json !== 'object') return null;
@@ -180,8 +224,11 @@ async function runUpstreamInner(options, handlers = {}) {
   if (maxTokens != null) payload.max_tokens = maxTokens;
   else if (config.maxTokens > 0) payload.max_tokens = config.maxTokens;
   // 工具定义必须透传，否则模型永远不会返回 tool_calls
-  if (Array.isArray(tools) && tools.length > 0) payload.tools = tools;
-  if (payload.tools && toolChoice != null) payload.tool_choice = toolChoice;
+  if (Array.isArray(tools) && tools.length > 0) {
+    const normalized = normalizeTools(tools);
+    if (normalized.length > 0) payload.tools = normalized;
+  }
+  if (payload.tools && toolChoice != null) payload.tool_choice = normalizeToolChoice(toolChoice);
   if (payload.tools && parallelToolCalls != null) payload.parallel_tool_calls = parallelToolCalls;
 
   const body = JSON.stringify(payload);

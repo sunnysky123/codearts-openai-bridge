@@ -193,6 +193,7 @@ user-session-id: <刚用完的会话>
 - **SSE 尾部残留**：上游最后一行可能没有换行符，解析时会在流结束时消费缓冲区，避免回答结尾被截断
 - **`system` 消息始终置顶**：`previous_response_id` 续接时，新请求的 `instructions` 会替换旧 system 并保持在列表首位
 - **工具调用**：`tools` / `tool_choice` / `parallel_tool_calls` 会转发上游；流式 `delta.tool_calls` 按 `index` 分片累积（含并行多工具），结束后统一转成 `function_call`。`arguments` 始终以 JSON 字符串返回，符合 OpenAI 规范
+- **`tools` 格式自动归一化**：上游只接受 Chat Completions 的嵌套结构 `{type:'function', function:{name,...}}`。Responses API 的扁平写法 `{type:'function', name, ...}` 会被自动转换；缺少 `name` 或 `function` 为空的项会被丢弃（否则上游报 `Tool function cannot empty`）；`web_search_preview` 等内置工具原样透传
 
 ---
 

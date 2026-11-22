@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 上游协议回归测试（mock fetch，不访问网络）：npm run test:upstream
-import { runUpstream } from '../src/upstream.js';
+import { runUpstream, normalizeTools, normalizeToolChoice } from '../src/upstream.js';
 
 const realFetch = globalThis.fetch;
 const keep = setInterval(() => {}, 1000);
@@ -210,6 +210,60 @@ console.log('');
   check('无 tools 时不发送 tool_choice', !('tool_choice' in p));
   check('无 tools 时不发送 tools', !('tools' in p));
   delete globalThis.__lastPayload2;
+}
+
+// ---- tools 格式归一化（Responses 扁平 vs Chat 嵌套）----
+{
+  const flat = [{ type: 'function', name: 'f', description: 'd', parameters: { type: 'object' } }];
+  const nested = [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }];
+
+  const n1 = normalizeTools(flat);
+  check('Responses 扁平 tools 转成嵌套', n1[0]?.function?.name === 'f' && n1[0]?.name === undefined, JSON.stringify(n1));
+  check('扁平 tools 保留 description', n1[0]?.function?.description === 'd');
+  check('扁平 tools 保留 parameters', n1[0]?.function?.parameters?.type === 'object');
+
+  const n2 = normalizeTools(nested);
+  check('Chat 嵌套 tools 保持不变', n2[0]?.function?.name === 'f', JSON.stringify(n2));
+
+  check('内置工具原样透传', normalizeTools([{ type: 'web_search_preview' }])[0]?.type === 'web_search_preview');
+  check('缺少 name 的工具被丢弃', normalizeTools([{ type: 'function', description: 'x' }]).length === 0);
+  check('空 function 被丢弃', normalizeTools([{ type: 'function', function: {} }]).length === 0);
+  check('缺省 parameters 补空 schema', normalizeTools([{ type: 'function', name: 'f' }])[0]?.function?.parameters?.type === 'object');
+  check('strict 字段被保留', normalizeTools([{ type: 'function', name: 'f', strict: true }])[0]?.function?.strict === true);
+  check('null/脏数据被安全跳过', normalizeTools([null, 'x', 42, { type: 'function', name: 'ok' }]).length === 1);
+
+  check('tool_choice {name} 转嵌套', normalizeToolChoice({ type: 'function', name: 'f' })?.function?.name === 'f');
+  check('tool_choice 字符串原样', normalizeToolChoice('auto') === 'auto');
+  check('tool_choice null 原样', normalizeToolChoice(null) === null);
+}
+
+// ---- 上游收到的 tools 一定是嵌套格式（回归 Tool function cannot empty）----
+{
+  const received = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('heartbeat')) return heartbeat;
+    const p = JSON.parse(init.body);
+    received.push(p);
+    // 复刻上游校验：function 为空即报错
+    if (p.tools?.some((t) => t.type === 'function' && (!t.function || !t.function.name))) {
+      return {
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        headers: { get: () => 'application/json' },
+        text: async () => JSON.stringify({ error_code: 'InferHub.001001015.400', error_msg: 'Tool function cannot empty' }),
+      };
+    }
+    let i = 0;
+    const sse = ['data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'];
+    return { ok: true, status: 200, headers: { get: () => 'text/event-stream' },
+      body: { getReader: () => ({ read: async () => (i < sse.length ? { done: false, value: Buffer.from(sse[i++], 'utf8') } : { done: true }) }) } };
+  };
+
+  const flat = [{ type: 'function', name: 'get_weather', description: 'w', parameters: { type: 'object' } }];
+  const r = await runUpstream({ messages: [{ role: 'user', content: 'x' }], model: 'speed', timeoutMs: 5000, tools: flat }, {});
+  check('Responses 风格 tools 不再触发 400', r.structured === true, r.stderr?.slice(0, 60));
+  check('上游收到的是嵌套格式', Boolean(received.at(-1)?.tools?.[0]?.function?.name), JSON.stringify(received.at(-1)?.tools));
 }
 
 clearInterval(keep);
