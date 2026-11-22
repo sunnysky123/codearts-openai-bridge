@@ -120,6 +120,49 @@ console.log('');
   check('resolveModel 未来模型透传', resolveModel('glm-9.9') === 'glm-9.9');
 }
 
+// ---- 工具调用：上游 tool_call 事件 → function_call item ----
+{
+  const b = new ResponseBuilder({ id: 'r5', model: 'm', createdAt: 1 });
+  b.begin();
+  b.handle({ type: 'tool_call', part: { callID: 'call_1', tool: 'get_weather', arguments: '{"city":"SH"}' } });
+  b.handle({ type: 'step_finish', part: { reason: 'tool_calls', tokens: {} } });
+  const { response } = b.finish({});
+
+  const fc = response.output.find((o) => o.type === 'function_call');
+  check('tool_call → function_call item', Boolean(fc), JSON.stringify(response.output.map((o) => o.type)));
+  check('function_call 保留 call_id', fc?.call_id === 'call_1', fc?.call_id);
+  check('function_call 保留 name', fc?.name === 'get_weather', fc?.name);
+  check(
+    'arguments 是 JSON 字符串',
+    typeof fc?.arguments === 'string' && JSON.parse(fc.arguments).city === 'SH',
+    typeof fc?.arguments,
+  );
+  check('toolCalls 已记录（供 chat 路由）', b.toolCalls.length === 1);
+}
+
+// ---- 工具调用：文本与 function_call 可共存 ----
+{
+  const b = new ResponseBuilder({ id: 'r6', model: 'm', createdAt: 1 });
+  b.begin();
+  b.handle({ type: 'text', part: { id: 't', text: 'let me check' } });
+    const toolEvents = b.handle({ type: 'tool_call', part: { callID: 'c2', tool: 'f', arguments: '{}' } });
+  b.handle({ type: 'step_finish', part: { reason: 'tool_calls', tokens: {} } });
+    const { response } = b.finish({});
+  const types = response.output.map((o) => o.type);
+  check('文本与工具调用共存', types.length === 2 && types.includes('message') && types.includes('function_call'), JSON.stringify(types));
+  check('message 已先收尾', response.output[0].status === 'completed');
+    check('流式事件含 output_item.done', toolEvents.some((e) => e.type === 'response.output_item.done'), JSON.stringify(toolEvents.map((e) => e.type)));
+}
+
+// ---- 工具调用：非法/空 arguments 兜底 ----
+{
+  const b = new ResponseBuilder({ id: 'r7', model: 'm', createdAt: 1 });
+  b.handle({ type: 'tool_call', part: { callID: 'c3', tool: 'f', arguments: '' } });
+  const { response } = b.finish({});
+  const fc = response.output.find((o) => o.type === 'function_call');
+  check('空 arguments 兜底为 {}', fc?.arguments === '{}', JSON.stringify(fc?.arguments));
+}
+
 console.log('');
 console.log(`  通过 ${pass} 项，失败 ${fail} 项`);
 console.log('');

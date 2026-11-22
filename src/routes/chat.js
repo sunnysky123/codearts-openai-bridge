@@ -77,6 +77,30 @@ export async function handleChatCompletions(req, res, body, ctx) {
     });
   };
 
+  const pushToolCalls = (calls) => {
+    if (!stream || res.writableEnded || !calls.length) return;
+    sseJson(res, {
+      id: responseId,
+      object: 'chat.completion.chunk',
+      created: createdAt,
+      model,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: calls.map((call, index) => ({
+              index,
+              id: call.call_id,
+              type: 'function',
+              function: { name: call.name, arguments: call.arguments },
+            })),
+          },
+          finish_reason: null,
+        },
+      ],
+    });
+  };
+
   let result;
   try {
     result = await ctx.semaphore.run(() =>
@@ -89,6 +113,9 @@ export async function handleChatCompletions(req, res, body, ctx) {
           temperature: body.temperature,
           topP: body.top_p,
           maxTokens: body.max_tokens,
+          tools: body.tools,
+          toolChoice: body.tool_choice,
+          parallelToolCalls: body.parallel_tool_calls,
         },
         {
           onEvent: (upstreamEvent) => {
@@ -139,9 +166,15 @@ export async function handleChatCompletions(req, res, body, ctx) {
     total_tokens: builder.usage.total_tokens,
   };
 
-  // 上游截断（max_tokens）与请求超时都用 finish_reason=length 表达
+  // 上游工具调用在 step_finish 前一次性下发，这里按 chat 语义补发 delta
+  const toolCalls = builder.toolCalls;
+  if (toolCalls.length > 0) pushToolCalls(toolCalls);
   const finishReason =
-    truncated || builder.incompleteReason === 'max_output_tokens' ? 'length' : 'stop';
+    truncated || builder.incompleteReason === 'max_output_tokens'
+      ? 'length'
+      : toolCalls.length > 0
+        ? 'tool_calls'
+        : 'stop';
 
   if (stream) {
     sseJson(res, {
@@ -158,7 +191,16 @@ export async function handleChatCompletions(req, res, body, ctx) {
     return;
   }
 
-  log.info(`← chat id=${responseId} chars=${builder.text.length}`);
+  const messagePayload = { role: 'assistant', content: builder.text || (toolCalls.length > 0 ? null : '') };
+  if (toolCalls.length > 0) {
+    messagePayload.tool_calls = toolCalls.map((call) => ({
+      id: call.call_id,
+      type: 'function',
+      function: { name: call.name, arguments: call.arguments },
+    }));
+  }
+
+  log.info(`← chat id=${responseId} chars=${builder.text.length} tool_calls=${toolCalls.length}`);
   return sendJson(res, 200, {
     id: responseId,
     object: 'chat.completion',
@@ -167,7 +209,7 @@ export async function handleChatCompletions(req, res, body, ctx) {
     choices: [
       {
         index: 0,
-        message: { role: 'assistant', content: builder.text },
+        message: messagePayload,
         finish_reason: finishReason,
         logprobs: null,
       },

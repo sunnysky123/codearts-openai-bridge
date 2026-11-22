@@ -121,6 +121,9 @@ export async function handleResponses(req, res, body, ctx) {
           temperature: body.temperature,
           topP: body.top_p,
           maxTokens: body.max_output_tokens,
+          tools: body.tools,
+          toolChoice: body.tool_choice,
+          parallelToolCalls: body.parallel_tool_calls,
         },
         {
           onEvent: (upstreamEvent) => {

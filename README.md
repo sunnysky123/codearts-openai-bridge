@@ -192,6 +192,7 @@ user-session-id: <刚用完的会话>
 - **输出被 `max_tokens` 截断**时上报 `status: "incomplete"` + `incomplete_details.reason: "max_output_tokens"`；请求超时上报 `reason: "timeout"`。`/v1/chat/completions` 用 `finish_reason: "length"` 表达同一语义
 - **SSE 尾部残留**：上游最后一行可能没有换行符，解析时会在流结束时消费缓冲区，避免回答结尾被截断
 - **`system` 消息始终置顶**：`previous_response_id` 续接时，新请求的 `instructions` 会替换旧 system 并保持在列表首位
+- **工具调用**：`tools` / `tool_choice` / `parallel_tool_calls` 会转发上游；流式 `delta.tool_calls` 按 `index` 分片累积（含并行多工具），结束后统一转成 `function_call`。`arguments` 始终以 JSON 字符串返回，符合 OpenAI 规范
 
 ---
 
@@ -230,7 +231,7 @@ BRIDGE_URL=http://127.0.0.1:8787 BRIDGE_API_KEY=xxx npm run test:sdk
 
 ## 已知限制
 
-- **没有工具调用**：上游是纯模型推理接口，CLI 那种「自己读写文件、执行命令」的 agent 能力依赖 CLI 本地运行时，无法在服务端复刻。客户端传入的 `tool_calls` 会被转成文本回灌，不会执行
+- **没有服务端工具执行**：桥接会把客户端的 `tools` / `tool_choice` / `parallel_tool_calls` 原样转发给上游，并正确回传 `tool_calls`（Chat Completions）与 `function_call`（Responses）。但**工具本身由客户端执行**——桥接不做文件读写或命令执行。历史消息里的 `tool_calls` / `tool` 结果会转成文本回灌，供模型理解上下文
 - **不支持图片**：图片输入降级为文本占位符
 - **鉴权只有 Bearer**：没有限流和配额，对公网提供服务建议前面套一层反向代理做 TLS 和限流
 - **历史在内存**：重启即失效，多实例部署需要外部存储

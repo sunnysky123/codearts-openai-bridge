@@ -149,6 +149,69 @@ console.log('');
   check('超时下发 step_finish:length', events.includes('step_finish:length'), JSON.stringify(events));
 }
 
+// ---- 工具调用 ----
+{
+  const chunks = [
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"ci' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'ty":"SH"}' } }] } }] },
+    { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+    { usage: { prompt_tokens: 5, completion_tokens: 3 } },
+  ];
+  mockSse(chunks.map((c) => 'data: ' + JSON.stringify(c) + '\n\n'));
+  const events = [];
+  const r = await runUpstream(
+    { messages: [{ role: 'user', content: 'x' }], model: 'speed', timeoutMs: 5000, tools: [{ type: 'function', function: { name: 'get_weather' } }] },
+    { onEvent: (e) => events.push(e) },
+  );
+  const call = events.find((e) => e.type === 'tool_call');
+  check('分片 tool_calls 被累积成一条', events.filter((e) => e.type === 'tool_call').length === 1);
+  check('tool_call 名称正确', call?.part?.tool === 'get_weather', call?.part?.tool);
+  check('tool_call 参数已拼接完整', call?.part?.arguments === '{"city":"SH"}', call?.part?.arguments);
+  check('arguments 保持字符串类型', typeof call?.part?.arguments === 'string');
+  check('tool_call 先于 step_finish 下发', events.findIndex((e) => e.type === 'tool_call') < events.findIndex((e) => e.type === 'step_finish'));
+  check('finish_reason=tool_calls 透传', r.finishReason === 'tool_calls', r.finishReason);
+}
+
+{
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('heartbeat')) return heartbeat;
+    const payload = JSON.parse(init.body);
+    globalThis.__lastPayload = payload;
+    let i = 0;
+    const sse = ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'];
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/event-stream' },
+      body: { getReader: () => ({ read: async () => (i < sse.length ? { done: false, value: Buffer.from(sse[i++], 'utf8') } : { done: true }) }) },
+    };
+  };
+  const tools = [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }];
+  await runUpstream({ messages: [{ role: 'user', content: 'x' }], model: 'speed', timeoutMs: 5000, tools, toolChoice: 'auto', parallelToolCalls: false }, {});
+  const p = globalThis.__lastPayload;
+  check('tools 已透传上游', Array.isArray(p.tools) && p.tools.length === 1);
+  check('tool_choice 已透传', p.tool_choice === 'auto', p.tool_choice);
+  check('parallel_tool_calls 已透传', p.parallel_tool_calls === false);
+  delete globalThis.__lastPayload;
+}
+
+{
+  // 无 tools 时不应发送 tool_choice，避免上游报错
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('heartbeat')) return heartbeat;
+    globalThis.__lastPayload2 = JSON.parse(init.body);
+    let i = 0;
+    const sse = ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'];
+    return { ok: true, status: 200, headers: { get: () => 'text/event-stream' },
+      body: { getReader: () => ({ read: async () => (i < sse.length ? { done: false, value: Buffer.from(sse[i++], 'utf8') } : { done: true }) }) } };
+  };
+  await runUpstream({ messages: [{ role: 'user', content: 'x' }], model: 'speed', timeoutMs: 5000, toolChoice: 'auto' }, {});
+  const p = globalThis.__lastPayload2;
+  check('无 tools 时不发送 tool_choice', !('tool_choice' in p));
+  check('无 tools 时不发送 tools', !('tools' in p));
+  delete globalThis.__lastPayload2;
+}
+
 clearInterval(keep);
 globalThis.fetch = realFetch;
 

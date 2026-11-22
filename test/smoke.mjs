@@ -254,6 +254,63 @@ if (firstId) {
   else bad('Chat 流式', `HTTP ${res.status}`);
 }
 
+// ---- 6b. 工具调用（Chat Completions）----
+{
+  const tools = [
+    {
+      type: 'function',
+      function: {
+        name: 'get_weather',
+        description: '查询天气',
+        parameters: { type: 'object', properties: { city: { type: 'string' } } },
+      },
+    },
+  ];
+  const r = await post(
+    '/v1/chat/completions',
+    { messages: [{ role: 'user', content: '查询上海天气' }], tools },
+    auth(),
+  );
+  const msg = r.json?.choices?.[0]?.message;
+  const calls = msg?.tool_calls;
+  if (r.status === 200 && Array.isArray(calls) && calls.length > 0) {
+    const okArgs = typeof calls[0]?.function?.arguments === 'string';
+    ok('Chat 工具调用', `name=${calls[0]?.function?.name} args类型=${typeof calls[0]?.function?.arguments}`);
+    if (!okArgs) bad('工具调用的 arguments 应为字符串', typeof calls[0]?.function?.arguments);
+  } else if (r.status === 200 && !calls) {
+    // 上游本次未选择调用工具，属正常
+    ok('Chat 工具调用', '上游未触发工具调用（模型行为，非桥接问题）');
+  } else {
+    bad('Chat 工具调用', r.text.slice(0, 160));
+  }
+}
+
+// ---- 6c. 工具调用（Responses）----
+{
+  const tools = [
+    {
+      type: 'function',
+      function: {
+        name: 'get_weather',
+        description: '查询天气',
+        parameters: { type: 'object', properties: { city: { type: 'string' } } },
+      },
+    },
+  ];
+  const r = await post('/v1/responses', { input: '查询上海天气', tools }, auth());
+  const output = r.json?.output || [];
+  const fc = output.find((o) => o.type === 'function_call');
+  if (r.status === 200 && fc) {
+    const okArgs = typeof fc.arguments === 'string' && fc.arguments.length > 0;
+    if (okArgs) ok('Responses 工具调用', `name=${fc.name}`);
+    else bad('Responses 工具调用', `arguments 应为非空字符串：${typeof fc.arguments}`);
+  } else if (r.status === 200) {
+    ok('Responses 工具调用', '上游未触发工具调用（模型行为，非桥接问题）');
+  } else {
+    bad('Responses 工具调用', r.text.slice(0, 160));
+  }
+}
+
 // ---- 汇总 ----
 console.log('');
 console.log(`  通过 ${pass} 项，失败 ${fail} 项`);

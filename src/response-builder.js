@@ -33,6 +33,7 @@ export class ResponseBuilder {
     this.usage = EMPTY_USAGE();
     this.textAll = '';
     this.incompleteReason = null;
+    this.toolCalls = []; // 本轮的 function_call（供 /v1/chat/completions 使用）
   }
 
   // ---------- 事件构造 ----------
@@ -59,12 +60,47 @@ export class ResponseBuilder {
     switch (cliEvent.type) {
       case 'text':
         return this.#onText(part);
+      case 'tool_call':
+        return this.#onToolCall(part);
       case 'step_finish':
         this.#onStepFinish(part);
         return [];
       default:
         return [];
     }
+  }
+
+  /** 上游的 tool_calls（流式累积后一次性下发）→ Responses 的 function_call item */
+  #onToolCall(part) {
+    const callId = part.callID || genId('call');
+    const name = part.tool || 'unknown';
+    // OpenAI 规范要求 arguments 为 JSON 字符串；上游可能返回空串，兜底为 {}
+    let args;
+    if (typeof part.arguments === 'string') {
+      args = part.arguments.trim() ? part.arguments : '{}';
+    } else {
+      args = JSON.stringify(part.arguments ?? {});
+    }
+
+    this.toolCalls.push({ call_id: callId, name, arguments: args });
+
+    const events = [];
+    // 工具调用与文本属于不同 output item，先收尾已产出的 message
+    this.#closeMessage(events);
+
+    const item = {
+      id: genId('fc'),
+      type: 'function_call',
+      status: 'completed',
+      call_id: callId,
+      name,
+      arguments: args,
+    };
+    const outputIndex = this.items.length;
+    this.items.push({ kind: 'function_call', item });
+    events.push(this.#evt('response.output_item.added', { output_index: outputIndex, item }));
+    events.push(this.#evt('response.output_item.done', { output_index: outputIndex, item }));
+    return events;
   }
 
   #onText(part) {
@@ -216,7 +252,9 @@ export class ResponseBuilder {
 
   /** 生成最终 response 对象 */
   snapshot(status, error = null) {
-    const output = this.items.map((entry) => this.#serializeMessage(entry.ref));
+    const output = this.items.map((entry) =>
+      entry.kind === 'function_call' ? entry.item : this.#serializeMessage(entry.ref),
+    );
 
     const metadata = { ...this.metadata };
 

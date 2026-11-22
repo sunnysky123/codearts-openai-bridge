@@ -161,6 +161,9 @@ async function runUpstreamInner(options, handlers = {}) {
     temperature,
     maxTokens,
     topP,
+    tools,
+    toolChoice,
+    parallelToolCalls,
   } = options;
 
   const { sessionId } = options;
@@ -176,6 +179,10 @@ async function runUpstreamInner(options, handlers = {}) {
   if (topP != null) payload.top_p = topP;
   if (maxTokens != null) payload.max_tokens = maxTokens;
   else if (config.maxTokens > 0) payload.max_tokens = config.maxTokens;
+  // 工具定义必须透传，否则模型永远不会返回 tool_calls
+  if (Array.isArray(tools) && tools.length > 0) payload.tools = tools;
+  if (payload.tools && toolChoice != null) payload.tool_choice = toolChoice;
+  if (payload.tools && parallelToolCalls != null) payload.parallel_tool_calls = parallelToolCalls;
 
   const body = JSON.stringify(payload);
   const headers = buildHeaders({
@@ -296,6 +303,8 @@ async function runUpstreamInner(options, handlers = {}) {
   let usage = null;
   let finishReason = null;
   let errored = null;
+  /** 流式工具调用累积：index -> { id, name, arguments } */
+  const toolAcc = new Map();
 
   handlers.onEvent?.({ type: 'step_start', sessionID: sessionId, part: { type: 'step-start', sessionID: sessionId } });
 
@@ -332,6 +341,16 @@ async function runUpstreamInner(options, handlers = {}) {
         type: 'text',
         part: { id: 'txt_main', type: 'text', text: textAll },
       });
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const call of delta.tool_calls) {
+        const index = Number.isInteger(call?.index) ? call.index : toolAcc.size;
+        const acc = toolAcc.get(index) || { id: '', name: '', arguments: '' };
+        if (call?.id) acc.id = call.id;
+        if (call?.function?.name) acc.name += call.function.name;
+        if (typeof call?.function?.arguments === 'string') acc.arguments += call.function.arguments;
+        toolAcc.set(index, acc);
+      }
     }
     if (choice.finish_reason) finishReason = choice.finish_reason;
     return false;
@@ -382,6 +401,21 @@ async function runUpstreamInner(options, handlers = {}) {
   const completionTokens = Number(usage?.completion_tokens) || 0;
   const promptTokens = Number(usage?.prompt_tokens) || 0;
   const cachedTokens = Number(usage?.prompt_tokens_details?.cached_tokens) || 0;
+
+  // 工具调用必须在 step_finish 之前下发，否则 builder 收尾后就无法再追加 item
+  for (const [, acc] of [...toolAcc.entries()].sort((a, b) => a[0] - b[0])) {
+    if (!acc.name) continue;
+    handlers.onEvent?.({
+      type: 'tool_call',
+      part: {
+        type: 'tool_call',
+        callID: acc.id || undefined,
+        tool: acc.name,
+        // OpenAI 规范要求 arguments 是 JSON 字符串，这里保持上游原始文本
+        arguments: acc.arguments || '{}',
+      },
+    });
+  }
 
   handlers.onEvent?.({
     type: 'step_finish',
