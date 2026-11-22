@@ -115,116 +115,7 @@ try {
   else bad('运行信息', `HTTP ${res.status}`);
 }
 
-// ---- 2. Responses 非流式 ----
-let firstId = null;
-{
-  const r = await post('/v1/responses', { input: '只回复两个字：你好' }, auth());
-  const text = r.json?.output?.[0]?.content?.[0]?.text ?? '';
-  if (r.status === 200 && r.json?.status === 'completed' && text) {
-    firstId = r.json.id;
-    ok('Responses 非流式', `status=completed tokens=${r.json.usage?.total_tokens}`);
-  } else {
-    bad('Responses 非流式', r.text.slice(0, 160));
-  }
-}
-
-// ---- 3. Responses 流式 ----
-{
-  const res = await fetch(`${BASE}/v1/responses`, {
-    method: 'POST',
-    headers: auth({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ input: '数到三', stream: true }),
-  });
-  const events = await readSse(res);
-  const names = events.map((e) => e.event).filter(Boolean);
-  const need = [
-    'response.created',
-    'response.output_text.delta',
-    'response.output_text.done',
-    'response.completed',
-  ];
-  const missing = need.filter((n) => !names.includes(n));
-  const hasText = events.some(
-    (e) => e.event === 'response.output_text.delta' && typeof e.data?.delta === 'string',
-  );
-  if (res.status === 200 && missing.length === 0 && hasText) {
-    ok('Responses 流式', `${names.length} 个事件`);
-  } else {
-    bad('Responses 流式', missing.length ? `缺少 ${missing.join(',')}` : `HTTP ${res.status}`);
-  }
-}
-
-// ---- 4. 多轮续接 ----
-if (firstId) {
-  const r = await post(
-    '/v1/responses',
-    { input: '我刚才说了什么？只回答内容', previous_response_id: firstId },
-    auth(),
-  );
-  const text = r.json?.output?.[0]?.content?.[0]?.text ?? '';
-  if (r.status === 200 && r.json?.previous_response_id === firstId && text) {
-    ok('previous_response_id 续接', text.slice(0, 24).replace(/\n/g, ' '));
-  } else {
-    bad('previous_response_id 续接', r.text.slice(0, 160));
-  }
-}
-
-// ---- 5. 错误处理 ----
-{
-  const r = await post('/v1/responses', { input: 'hi', previous_response_id: 'resp_not_exist' }, auth());
-  if (r.status === 400 && r.json?.error?.code === 'previous_response_not_found') {
-    ok('无效 previous_response_id 返回 400');
-  } else bad('无效 previous_response_id 返回 400', `HTTP ${r.status}`);
-}
-
-{
-  const r = await post('/v1/responses', {}, auth());
-  if (r.status === 400) ok('缺少 input 返回 400');
-  else bad('缺少 input 返回 400', `HTTP ${r.status}`);
-}
-
-{
-  const res = await fetch(`${BASE}/v1/unknown`, { headers: auth() });
-  if (res.status === 404) ok('未知路由返回 404');
-  else bad('未知路由返回 404', `HTTP ${res.status}`);
-}
-
-// ---- 5b. 请求体过大应返回 413 JSON，而不是连接重置 ----
-{
-  try {
-    const res = await fetch(`${BASE}/v1/responses`, {
-      method: 'POST',
-      headers: auth({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ input: 'x'.repeat(33 * 1024 * 1024) }),
-    });
-    const j = await res.json().catch(() => null);
-    if (res.status === 413 && j?.error?.code === 'request_too_large') ok('超大请求体返回 413');
-    else bad('超大请求体返回 413', `HTTP ${res.status}`);
-  } catch (err) {
-    bad('超大请求体返回 413', `连接被重置：${err.message}`);
-  }
-}
-
-// ---- 5c. 截断（finish_reason=length）应上报 incomplete ----
-{
-  const r = await post(
-    '/v1/responses',
-    { input: '请输出很长的内容', max_output_tokens: 1 },
-    auth(),
-  );
-  if (r.status === 200 && r.json?.status === 'completed') {
-    ok('短输出正常完成', `status=${r.json.status}`);
-  } else if (r.status === 200 && r.json?.status === 'incomplete') {
-    const reason = r.json?.incomplete_details?.reason;
-    const expected = reason === 'max_output_tokens' || reason === 'timeout';
-    if (expected) ok('截断上报 incomplete', `reason=${reason}`);
-    else bad('截断上报 incomplete', `reason=${reason}`);
-  } else {
-    bad('截断上报 incomplete', r.text.slice(0, 160));
-  }
-}
-
-// ---- 6. Chat Completions ----
+// ---- 2. Chat Completions 非流式 ----
 {
   const r = await post(
     '/v1/chat/completions',
@@ -241,6 +132,7 @@ if (firstId) {
   else bad('Chat 非流式', r.text.slice(0, 160));
 }
 
+// ---- 3. Chat Completions 流式 ----
 {
   const res = await fetch(`${BASE}/v1/chat/completions`, {
     method: 'POST',
@@ -254,7 +146,7 @@ if (firstId) {
   else bad('Chat 流式', `HTTP ${res.status}`);
 }
 
-// ---- 6b. 工具调用（Chat Completions）----
+// ---- 4. 工具调用 ----
 {
   const tools = [
     {
@@ -285,55 +177,58 @@ if (firstId) {
   }
 }
 
-// ---- 6c. 工具调用（Responses）----
+// ---- 5. 错误处理 ----
 {
-  const tools = [
-    {
-      type: 'function',
-      function: {
-        name: 'get_weather',
-        description: '查询天气',
-        parameters: { type: 'object', properties: { city: { type: 'string' } } },
-      },
-    },
-  ];
-  const r = await post('/v1/responses', { input: '查询上海天气', tools }, auth());
-  const output = r.json?.output || [];
-  const fc = output.find((o) => o.type === 'function_call');
-  if (r.status === 200 && fc) {
-    const okArgs = typeof fc.arguments === 'string' && fc.arguments.length > 0;
-    if (okArgs) ok('Responses 工具调用', `name=${fc.name}`);
-    else bad('Responses 工具调用', `arguments 应为非空字符串：${typeof fc.arguments}`);
-  } else if (r.status === 200) {
-    ok('Responses 工具调用', '上游未触发工具调用（模型行为，非桥接问题）');
-  } else {
-    bad('Responses 工具调用', r.text.slice(0, 160));
+  const r = await post('/v1/chat/completions', {}, auth());
+  if (r.status === 400 && r.json?.error?.param === 'messages') ok('缺少 messages 返回 400');
+  else bad('缺少 messages 返回 400', `HTTP ${r.status}`);
+}
+
+{
+  const res = await fetch(`${BASE}/v1/unknown`, { headers: auth() });
+  if (res.status === 404) ok('未知路由返回 404');
+  else bad('未知路由返回 404', `HTTP ${res.status}`);
+}
+
+{
+  const res = await fetch(`${BASE}/v1/responses`, {
+    method: 'POST',
+    headers: auth({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ input: 'hi' }),
+  });
+  if (res.status === 404) ok('Responses API 已下线（404）');
+  else bad('Responses API 已下线（404）', `HTTP ${res.status}`);
+}
+
+// ---- 6. 请求体过大应返回 413 JSON，而不是连接重置 ----
+{
+  try {
+    const res = await fetch(`${BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: auth({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'x'.repeat(33 * 1024 * 1024) }] }),
+    });
+    const j = await res.json().catch(() => null);
+    if (res.status === 413 && j?.error?.code === 'request_too_large') ok('超大请求体返回 413');
+    else bad('超大请求体返回 413', `HTTP ${res.status}`);
+  } catch (err) {
+    bad('超大请求体返回 413', `连接被重置：${err.message}`);
   }
 }
 
-// ---- 6d. Responses 风格 tools（扁平结构）不应报 Tool function cannot empty ----
+// ---- 7. 截断（finish_reason=length）----
 {
-  const flatTools = [
-    {
-      type: 'function',
-      name: 'get_weather',
-      description: '查询天气',
-      parameters: { type: 'object', properties: { city: { type: 'string' } } },
-    },
-  ];
-  const r = await post('/v1/responses', { input: '查询上海天气', tools: flatTools }, auth());
-  if (r.status === 200) {
-    ok('Responses 扁平格式 tools', `status=${r.json?.status}`);
+  const r = await post(
+    '/v1/chat/completions',
+    { messages: [{ role: 'user', content: '请输出很长的内容' }], max_tokens: 1 },
+    auth(),
+  );
+  const reason = r.json?.choices?.[0]?.finish_reason;
+  if (r.status === 200 && (reason === 'length' || reason === 'stop')) {
+    ok('max_tokens 截断语义', `finish_reason=${reason}`);
   } else {
-    bad('Responses 扁平格式 tools', r.text.slice(0, 200));
+    bad('max_tokens 截断语义', r.text.slice(0, 160));
   }
-}
-
-// ---- 6e. 内置工具（非 function 类型）应透传不报错 ----
-{
-  const r = await post('/v1/responses', { input: '你好', tools: [{ type: 'web_search_preview' }] }, auth());
-  if (r.status === 200) ok('内置工具透传', `status=${r.json?.status}`);
-  else bad('内置工具透传', r.text.slice(0, 200));
 }
 
 // ---- 汇总 ----

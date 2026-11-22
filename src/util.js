@@ -35,14 +35,7 @@ export function now() {
   return Math.floor(Date.now() / 1000);
 }
 
-/** 写一条 SSE 消息（同时带 event 与 data.type，兼容各家客户端） */
-export function sseWrite(res, type, payload) {
-  const data = payload === undefined ? { type } : { type, ...payload };
-  res.write(`event: ${type}\n`);
-  res.write(`data: ${JSON.stringify(data)}\n\n`);
-}
-
-/** 只写 data 的标准 SSE（Chat Completions 用，不带 type 包装） */
+/** 写一条 data-only 的标准 SSE（Chat Completions 用，不带 type 包装） */
 export function sseJson(res, payload) {
   res.write(`data: ${JSON.stringify(payload)}\n\n`);
 }
@@ -52,7 +45,7 @@ export function sseComment(res, text = 'keep-alive') {
   res.write(`: ${text}\n\n`);
 }
 
-/** 建立流式 SSE 响应通道（Responses / Chat 共用） */
+/** 建立流式 SSE 响应通道 */
 export function openSse(res) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -128,19 +121,4 @@ export class Semaphore {
       this.release();
     }
   }
-}
-
-/** 把任意异常转成 OpenAI 风格的错误体 */
-export function errorBody(message, type = 'invalid_request_error', code = null, status = 400) {
-  return {
-    status,
-    body: {
-      error: {
-        message,
-        type,
-        param: null,
-        code: code ?? null,
-      },
-    },
-  };
 }

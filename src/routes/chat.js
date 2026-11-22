@@ -1,8 +1,8 @@
-// POST /v1/chat/completions —— 兼容只支持 Chat Completions 的客户端（直接透传到上游）
+// POST /v1/chat/completions —— OpenAI Chat Completions 兼容实现（直接透传到上游）
 import { config, resolveModel } from '../config.js';
 import { runUpstream } from '../upstream.js';
 import { normalizeChatMessages, trimHistory } from '../messages.js';
-import { ResponseBuilder } from '../response-builder.js';
+import { ChatAccumulator } from '../chat-builder.js';
 import {
   attachAbort,
   genId,
@@ -45,7 +45,7 @@ export async function handleChatCompletions(req, res, body, ctx) {
     });
   }
 
-  const builder = new ResponseBuilder({
+  const accumulator = new ChatAccumulator({
     id: responseId,
     model,
     createdAt,
@@ -119,9 +119,8 @@ export async function handleChatCompletions(req, res, body, ctx) {
         },
         {
           onEvent: (upstreamEvent) => {
-            for (const evt of builder.handle(upstreamEvent)) {
-              if (evt.type === 'response.output_text.delta') pushChunk(evt.payload.delta);
-            }
+            const delta = accumulator.handle(upstreamEvent);
+            if (delta) pushChunk(delta);
           },
         },
       ),
@@ -144,7 +143,7 @@ export async function handleChatCompletions(req, res, body, ctx) {
   }
 
   const timedOut = result.killedBy === 'timeout';
-  const truncated = timedOut && builder.text.length > 0;
+  const truncated = timedOut && accumulator.text.length > 0;
   // 超时但已生成部分内容时按截断处理，保留已有文本；否则视为上游失败
   const failed = !result.structured && !truncated;
   if (failed) {
@@ -160,17 +159,13 @@ export async function handleChatCompletions(req, res, body, ctx) {
     });
   }
 
-  const usage = {
-    prompt_tokens: builder.usage.input_tokens,
-    completion_tokens: builder.usage.output_tokens + builder.usage.output_tokens_details.reasoning_tokens,
-    total_tokens: builder.usage.total_tokens,
-  };
+  const usage = accumulator.usage;
 
   // 上游工具调用在 step_finish 前一次性下发，这里按 chat 语义补发 delta
-  const toolCalls = builder.toolCalls;
+  const toolCalls = accumulator.toolCalls;
   if (toolCalls.length > 0) pushToolCalls(toolCalls);
   const finishReason =
-    truncated || builder.incompleteReason === 'max_output_tokens'
+    truncated || accumulator.incompleteReason === 'max_output_tokens'
       ? 'length'
       : toolCalls.length > 0
         ? 'tool_calls'
@@ -187,11 +182,11 @@ export async function handleChatCompletions(req, res, body, ctx) {
     });
     res.write('data: [DONE]\n\n');
     res.end();
-    log.info(`← chat id=${responseId} stream done chars=${builder.text.length}`);
+    log.info(`← chat id=${responseId} stream done chars=${accumulator.text.length}`);
     return;
   }
 
-  const messagePayload = { role: 'assistant', content: builder.text || (toolCalls.length > 0 ? null : '') };
+  const messagePayload = { role: 'assistant', content: accumulator.text || (toolCalls.length > 0 ? null : '') };
   if (toolCalls.length > 0) {
     messagePayload.tool_calls = toolCalls.map((call) => ({
       id: call.call_id,
@@ -200,7 +195,7 @@ export async function handleChatCompletions(req, res, body, ctx) {
     }));
   }
 
-  log.info(`← chat id=${responseId} chars=${builder.text.length} tool_calls=${toolCalls.length}`);
+  log.info(`← chat id=${responseId} chars=${accumulator.text.length} tool_calls=${toolCalls.length}`);
   return sendJson(res, 200, {
     id: responseId,
     object: 'chat.completion',

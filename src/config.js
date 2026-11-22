@@ -100,10 +100,6 @@ export const config = {
   timeoutMs: int(process.env.CODEARTS_TIMEOUT_MS, 300000),
   // 上游对同一账号的并发会话有硬上限（实测 3），默认不超过它
   maxConcurrency: int(process.env.BRIDGE_MAX_CONCURRENCY, 3),
-
-  // ---- 兼容项 ----
-  sessionTtlMs: int(process.env.BRIDGE_SESSION_TTL_MS, 12 * 60 * 60 * 1000),
-  maxStoreEntries: int(process.env.BRIDGE_MAX_SESSIONS, 2000),
 };
 
 /** 去掉历史配置里的 provider 前缀，如 huaweicloud-maas/glm-5.3 */

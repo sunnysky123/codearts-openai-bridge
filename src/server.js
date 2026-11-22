@@ -6,9 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config, modelIds } from './config.js';
 import { authenticate } from './auth.js';
-import { handleResponses } from './routes/responses.js';
 import { handleChatCompletions } from './routes/chat.js';
-import { store } from './store.js';
 import { Semaphore, log, now, sendJson } from './util.js';
 
 const MAX_BODY = 32 * 1024 * 1024; // 32MB，够放长上下文
@@ -65,23 +63,11 @@ function readBody(req) {
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, OpenAI-Beta');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
 }
 
 function clientIp(req) {
   return (req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
-}
-
-/** 统一的 404（Responses 对象不存在） */
-function sendNotFound(res, id) {
-  return sendJson(res, 404, {
-    error: {
-      message: `Response ${id} not found`,
-      type: 'invalid_request_error',
-      param: null,
-      code: 'not_found',
-    },
-  });
 }
 
 /** 统一处理鉴权失败：返回 OpenAI 风格错误体，并带 WWW-Authenticate */
@@ -130,7 +116,6 @@ const server = http.createServer(async (req, res) => {
         version: process.env.npm_package_version || VERSION,
         model: config.defaultModel,
         upstream: `https://${config.upstreamHost}${config.upstreamPath}`,
-        sessions: store.size,
         concurrency: config.maxConcurrency,
         auth: { scheme: 'bearer', keys: config.apiKeys.length },
         uptime_s: Math.round(process.uptime()),
@@ -147,37 +132,6 @@ const server = http.createServer(async (req, res) => {
           owned_by: 'huaweicloud-codearts',
         })),
       });
-    }
-
-    if (path === '/v1/responses' && method === 'POST') {
-      const body = await readBody(req);
-      return await handleResponses(req, res, body, ctx);
-    }
-
-    const respMatch = path.match(/^\/v1\/responses\/([^/]+)$/);
-    if (respMatch) {
-      const id = decodeURIComponent(respMatch[1]);
-      if (method === 'GET') {
-        const record = store.get(id);
-        if (!record?.response) return sendNotFound(res, id);
-        return sendJson(res, 200, record.response);
-      }
-      if (method === 'DELETE') {
-        const existed = store.delete(id);
-        return sendJson(res, 200, {
-          id,
-          object: 'response.deleted',
-          deleted: existed,
-        });
-      }
-    }
-
-    const inputItemsMatch = path.match(/^\/v1\/responses\/([^/]+)\/input_items$/);
-    if (inputItemsMatch && method === 'GET') {
-      const id = decodeURIComponent(inputItemsMatch[1]);
-      const record = store.get(id);
-      if (!record?.response) return sendNotFound(res, id);
-      return sendJson(res, 200, { object: 'list', data: record.inputItems || [], has_more: false });
     }
 
     if ((path === '/v1/chat/completions' || path === '/chat/completions') && method === 'POST') {

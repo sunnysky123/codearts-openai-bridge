@@ -189,7 +189,7 @@ export function describeUpstreamError(err) {
 }
 
 /**
- * 调用一次上游对话，按 CLI 事件格式回调，便于复用既有 ResponseBuilder。
+ * 调用一次上游对话，按统一事件格式回调，便于 ChatAccumulator 累积文本与工具调用。
  *
  * @param {object} options messages/model/signal/timeoutMs
  * @param {object} handlers onEvent(evt)
@@ -383,7 +383,7 @@ async function runUpstreamInner(options, handlers = {}) {
     }
     if (typeof delta.content === 'string' && delta.content) {
       textAll += delta.content;
-      // 传累计全文，ResponseBuilder 会自行算出增量
+      // 传累计全文，ChatAccumulator 会自行算出增量
       handlers.onEvent?.({
         type: 'text',
         part: { id: 'txt_main', type: 'text', text: textAll },
@@ -443,7 +443,7 @@ async function runUpstreamInner(options, handlers = {}) {
 
   if (errored) return fail(`${errored.code}: ${errored.message}`);
 
-  // 上游 completion_tokens 已包含 reasoning_tokens，这里拆开以匹配 ResponseBuilder 的累加口径
+  // 上游 completion_tokens 已包含 reasoning_tokens，这里拆开以匹配 ChatAccumulator 的累加口径
   const reasoningTokens = Number(usage?.completion_tokens_details?.reasoning_tokens) || 0;
   const completionTokens = Number(usage?.completion_tokens) || 0;
   const promptTokens = Number(usage?.prompt_tokens) || 0;

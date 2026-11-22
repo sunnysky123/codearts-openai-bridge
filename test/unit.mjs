@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 纯逻辑回归测试（无需启动服务、无需上游）：npm run test:unit
 // 覆盖历史审计中修复的关键行为，避免再次回归。
-import { ResponseBuilder } from '../src/response-builder.js';
+import { ChatAccumulator } from '../src/chat-builder.js';
 import { normalizeChatMessages, trimHistory } from '../src/messages.js';
 import { authenticate } from '../src/auth.js';
 import { resolveModel, modelIds, config } from '../src/config.js';
@@ -18,54 +18,66 @@ const bad = (n, d = '') => {
 };
 const check = (name, cond, detail = '') => (cond ? ok(name) : bad(name, detail));
 
+const make = () => new ChatAccumulator({ id: 'c1', model: 'm', createdAt: 1 });
+
 console.log('');
 
-// ---- ResponseBuilder：截断与错误语义 ----
+// ---- ChatAccumulator：文本增量 ----
 {
-  const b = new ResponseBuilder({ id: 'r1', model: 'm', createdAt: 1 });
-  b.begin();
-  b.handle({ type: 'text', part: { id: 't', text: 'cut' } });
-  b.handle({ type: 'step_finish', part: { reason: 'length', tokens: { input: 1, output: 1 } } });
-  const { response, events } = b.finish({});
+  const a = make();
+  const d1 = a.handle({ type: 'text', part: { id: 't', text: '你' } });
+  const d2 = a.handle({ type: 'text', part: { id: 't', text: '你好' } });
+  const d3 = a.handle({ type: 'text', part: { id: 't', text: '你好' } });
+  check('累计快照差分出增量', d1 === '你' && d2 === '好' && d3 === '', `${d1}|${d2}|${d3}`);
+  check('全文拼接正确', a.text === '你好', a.text);
+}
 
-  check('reason=length → status=incomplete', response.status === 'incomplete', response.status);
+{
+  const a = make();
+  a.handle({ type: 'text', part: { id: 't', text: 'AB' } });
+  const d = a.handle({ type: 'text', part: { id: 't', text: 'CD' } });
+  check('增量事件原样下发', d === 'CD', d);
+  check('改写内容整体补发', a.text === 'ABCD', a.text);
+}
+
+// ---- ChatAccumulator：截断与用量 ----
+{
+  const a = make();
+  a.handle({ type: 'text', part: { id: 't', text: 'cut' } });
+  a.handle({ type: 'step_finish', part: { reason: 'length', tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 3, write: 1 } } } });
+  check('reason=length → max_output_tokens', a.incompleteReason === 'max_output_tokens', a.incompleteReason);
+  check('prompt_tokens 含缓存读写', a.usage.prompt_tokens === 14, String(a.usage.prompt_tokens));
+  check('completion_tokens 含 reasoning', a.usage.completion_tokens === 7, String(a.usage.completion_tokens));
+  check('total_tokens 等于两项之和', a.usage.total_tokens === 21, String(a.usage.total_tokens));
+}
+
+{
+  const a = make();
+  a.handle({ type: 'step_finish', part: { reason: 'stop', tokens: {} } });
+  check('reason=stop → incompleteReason=null', a.incompleteReason === null);
+}
+
+// ---- ChatAccumulator：工具调用 ----
+{
+  const a = make();
+  a.handle({ type: 'tool_call', part: { callID: 'call_1', tool: 'get_weather', arguments: '{"city":"SH"}' } });
+  check('tool_call 记录 call_id', a.toolCalls[0]?.call_id === 'call_1', a.toolCalls[0]?.call_id);
+  check('tool_call 记录 name', a.toolCalls[0]?.name === 'get_weather', a.toolCalls[0]?.name);
   check(
-    'reason=length → max_output_tokens',
-    response.incomplete_details?.reason === 'max_output_tokens',
-    JSON.stringify(response.incomplete_details),
+    'arguments 保持 JSON 字符串',
+    typeof a.toolCalls[0]?.arguments === 'string' && JSON.parse(a.toolCalls[0].arguments).city === 'SH',
+    typeof a.toolCalls[0]?.arguments,
   );
-  check('reason=length → response.incomplete 事件', events.at(-1).type === 'response.incomplete');
-  check('残留在 metadata 里的工具调用计数已移除', !JSON.stringify(response.metadata || {}).includes('codearts_tool_calls'));
 }
 
 {
-  const b = new ResponseBuilder({ id: 'r2', model: 'm', createdAt: 1 });
-  b.begin();
-  b.handle({ type: 'text', part: { id: 't', text: 'ok' } });
-  b.handle({ type: 'step_finish', part: { reason: 'stop', tokens: {} } });
-  const { response } = b.finish({});
-  check('reason=stop → status=completed', response.status === 'completed', response.status);
-  check('reason=stop → incomplete_details=null', response.incomplete_details === null);
-}
-
-{
-  const b = new ResponseBuilder({ id: 'r3', model: 'm', createdAt: 1 });
-  b.begin();
-  b.handle({ type: 'text', part: { id: 't', text: 'partial' } });
-  b.handle({ type: 'step_finish', part: { reason: 'length' } });
-  const { response } = b.finish({ error: { code: 'x', message: 'boom' } });
-  check('error 覆盖截断状态', response.status === 'failed', response.status);
-  check('error 时不上报 incomplete_details', response.incomplete_details === null);
-  check('error 会出现在响应体里', response.error?.message === 'boom');
-}
-
-// ---- ResponseBuilder：CLI 遗留工具事件不再被消费 ----
-{
-  const b = new ResponseBuilder({ id: 'r4', model: 'm', createdAt: 1 });
-  const events = b.handle({ type: 'tool_use', part: { tool: 'x', callID: 'c1' } });
-  check('tool_use 事件已忽略', events.length === 0);
-  const errEvents = b.handle({ type: 'error', error: { message: 'x' } });
-  check('未使用的 error 事件已移除', errEvents.length === 0);
+  const a = make();
+  a.handle({ type: 'tool_call', part: { callID: 'c2', tool: 'f', arguments: '' } });
+  a.handle({ type: 'tool_call', part: { tool: 'g' } });
+  check('空 arguments 兜底为 {}', a.toolCalls[0]?.arguments === '{}', a.toolCalls[0]?.arguments);
+  check('缺省 arguments 兜底为 {}', a.toolCalls[1]?.arguments === '{}', a.toolCalls[1]?.arguments);
+  check('缺省 callID 自动生成', typeof a.toolCalls[1]?.call_id === 'string' && a.toolCalls[1].call_id.length > 0);
+  check('多个工具调用全部保留', a.toolCalls.length === 2);
 }
 
 // ---- messages：assistant 的 tool_calls 不再丢失 ----
@@ -118,49 +130,6 @@ console.log('');
   check('resolveModel 去 provider 前缀', resolveModel('huaweicloud-maas/glm-5.3') === 'glm-5.3');
   check('resolveModel 未知模型回落默认', resolveModel('gpt-4o') === config.defaultModel);
   check('resolveModel 未来模型透传', resolveModel('glm-9.9') === 'glm-9.9');
-}
-
-// ---- 工具调用：上游 tool_call 事件 → function_call item ----
-{
-  const b = new ResponseBuilder({ id: 'r5', model: 'm', createdAt: 1 });
-  b.begin();
-  b.handle({ type: 'tool_call', part: { callID: 'call_1', tool: 'get_weather', arguments: '{"city":"SH"}' } });
-  b.handle({ type: 'step_finish', part: { reason: 'tool_calls', tokens: {} } });
-  const { response } = b.finish({});
-
-  const fc = response.output.find((o) => o.type === 'function_call');
-  check('tool_call → function_call item', Boolean(fc), JSON.stringify(response.output.map((o) => o.type)));
-  check('function_call 保留 call_id', fc?.call_id === 'call_1', fc?.call_id);
-  check('function_call 保留 name', fc?.name === 'get_weather', fc?.name);
-  check(
-    'arguments 是 JSON 字符串',
-    typeof fc?.arguments === 'string' && JSON.parse(fc.arguments).city === 'SH',
-    typeof fc?.arguments,
-  );
-  check('toolCalls 已记录（供 chat 路由）', b.toolCalls.length === 1);
-}
-
-// ---- 工具调用：文本与 function_call 可共存 ----
-{
-  const b = new ResponseBuilder({ id: 'r6', model: 'm', createdAt: 1 });
-  b.begin();
-  b.handle({ type: 'text', part: { id: 't', text: 'let me check' } });
-    const toolEvents = b.handle({ type: 'tool_call', part: { callID: 'c2', tool: 'f', arguments: '{}' } });
-  b.handle({ type: 'step_finish', part: { reason: 'tool_calls', tokens: {} } });
-    const { response } = b.finish({});
-  const types = response.output.map((o) => o.type);
-  check('文本与工具调用共存', types.length === 2 && types.includes('message') && types.includes('function_call'), JSON.stringify(types));
-  check('message 已先收尾', response.output[0].status === 'completed');
-    check('流式事件含 output_item.done', toolEvents.some((e) => e.type === 'response.output_item.done'), JSON.stringify(toolEvents.map((e) => e.type)));
-}
-
-// ---- 工具调用：非法/空 arguments 兜底 ----
-{
-  const b = new ResponseBuilder({ id: 'r7', model: 'm', createdAt: 1 });
-  b.handle({ type: 'tool_call', part: { callID: 'c3', tool: 'f', arguments: '' } });
-  const { response } = b.finish({});
-  const fc = response.output.find((o) => o.type === 'function_call');
-  check('空 arguments 兜底为 {}', fc?.arguments === '{}', JSON.stringify(fc?.arguments));
 }
 
 console.log('');

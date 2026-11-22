@@ -2,7 +2,7 @@
   "name": "codearts-openai-bridge",
   "version": "2.0.0",
   "private": true,
-  "description": "把华为云 CodeArts 模型网关转换为 OpenAI Responses / Chat Completions API（纯 HTTP 实现，零依赖，可在云函数中运行）",
+  "description": "把华为云 CodeArts 模型网关转换为 OpenAI Chat Completions API（纯 HTTP 实现，零依赖，可在云函数中运行）",
   "type": "module",
   "main": "src/server.js",
   "bin": {
