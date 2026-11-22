@@ -1,0 +1,158 @@
+#!/usr/bin/env node
+// 上游协议回归测试（mock fetch，不访问网络）：npm run test:upstream
+import { runUpstream } from '../src/upstream.js';
+
+const realFetch = globalThis.fetch;
+const keep = setInterval(() => {}, 1000);
+
+let pass = 0;
+let fail = 0;
+const ok = (n) => {
+  pass += 1;
+  console.log(`  ✔ ${n}`);
+};
+const bad = (n, d = '') => {
+  fail += 1;
+  console.log(`  ✖ ${n}${d ? '  ' + d : ''}`);
+};
+const check = (name, cond, detail = '') => (cond ? ok(name) : bad(name, detail));
+
+const heartbeat = {
+  ok: true,
+  status: 200,
+  headers: { get: () => 'application/json' },
+  text: async () => '{}',
+};
+
+/** 构造一个返回固定 SSE 分片的上游 */
+function mockSse(chunks, contentType = 'text/event-stream') {
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('heartbeat')) return heartbeat;
+    let i = 0;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => contentType },
+      body: {
+        getReader: () => ({
+          read: async () =>
+            i < chunks.length ? { done: false, value: Buffer.from(chunks[i++], 'utf8') } : { done: true },
+        }),
+      },
+    };
+  };
+}
+
+const call = (extra = {}) =>
+  runUpstream({ messages: [{ role: 'user', content: 'x' }], model: 'speed', timeoutMs: 5000, ...extra }, extra.handlers || {});
+
+console.log('');
+
+// ---- SSE 解析 ----
+{
+  mockSse(['data: {"choices":[{"delta":{"content":"AB"}}]}\ndata: {"choices":[{"delta":{"content":"CD"}}]}']);
+  const r = await call();
+  check('末尾无换行的最后一段不被丢弃', r.textLength === 4, `textLength=${r.textLength}`);
+}
+
+{
+  mockSse([
+    'data: {"choices":[{"delta":{"content":"AB"}}]}\n\ndata: {"choices":[{"delta":{"content":"CD"}}]}\n\n',
+  ]);
+  const r = await call();
+  check('标准 SSE（带空行）正常解析', r.textLength === 4, `textLength=${r.textLength}`);
+}
+
+{
+  mockSse([': keep-alive\n\ndata: {"choices":[{"delta":{"content":"X"}}]}\n\n']);
+  const r = await call();
+  check('注释行被忽略', r.textLength === 1, `textLength=${r.textLength}`);
+}
+
+{
+  mockSse(['data: not-json\n\ndata: {"choices":[{"delta":{"content":"X"}}]}\n\n']);
+  const r = await call();
+  check('坏 JSON 行不会中断流', r.structured && r.textLength === 1, `structured=${r.structured}`);
+}
+
+{
+  mockSse(['data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n']);
+  const r = await call();
+  check('finish_reason=length 透传', r.finishReason === 'length', r.finishReason);
+}
+
+// ---- 响应类型校验 ----
+{
+  mockSse(['hello'], 'text/plain');
+  const r = await call();
+  check('text/plain 判为失败', r.structured === false, `structured=${r.structured}`);
+  check('text/plain 有可读错误', /非预期/.test(r.stderr), r.stderr.slice(0, 40));
+}
+
+{
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('heartbeat')) return heartbeat;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () => '{"error_code":"TM.000010051","error_msg":"no permission"}',
+    };
+  };
+  const r = await call();
+  check('200+JSON 业务错误被识别', r.structured === false && r.stderr.includes('TM.000010051'), r.stderr);
+}
+
+{
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('heartbeat')) return heartbeat;
+    return {
+      ok: false,
+      status: 503,
+      statusText: 'Service Unavailable',
+      headers: { get: () => 'application/json' },
+      text: async () => '{"error_code":"APIG.0613","error_msg":"IAM service is currently unavailable"}',
+    };
+  };
+  const r = await call();
+  check('非 2xx 业务错误被识别', r.structured === false && r.upstreamStatus === 503, r.stderr.slice(0, 50));
+  check('APIG.0613 有中文提示', /AK\/SK/.test(r.stderr), r.stderr.slice(0, 40));
+}
+
+// ---- 超时 ----
+{
+  const events = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('heartbeat')) return heartbeat;
+    const signal = init.signal;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/event-stream' },
+      body: {
+        getReader: () => ({
+          read: () =>
+            new Promise((_, reject) =>
+              signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
+            ),
+        }),
+      },
+    };
+  };
+  const r = await runUpstream(
+    { messages: [{ role: 'user', content: 'x' }], model: 'speed', timeoutMs: 200 },
+    { onEvent: (e) => events.push(e.part?.reason ? `${e.type}:${e.part.reason}` : e.type) },
+  );
+  check('超时标记 killedBy=timeout', r.killedBy === 'timeout', r.killedBy);
+  check('超时标记 aborted', r.aborted === true);
+  check('超时按 truncation 处理', r.structured === true, `structured=${r.structured}`);
+  check('超时下发 step_finish:length', events.includes('step_finish:length'), JSON.stringify(events));
+}
+
+clearInterval(keep);
+globalThis.fetch = realFetch;
+
+console.log('');
+console.log(`  通过 ${pass} 项，失败 ${fail} 项`);
+console.log('');
+process.exit(fail === 0 ? 0 : 1);
