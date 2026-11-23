@@ -1,10 +1,12 @@
-// 把上游 SSE 事件累积成 Chat Completions 需要的文本、用量与工具调用
+// 把上游 SSE 事件累积成 Chat Completions 需要的文本、推理内容、用量与工具调用
 import { genId } from './util.js';
 
 const EMPTY_USAGE = () => ({
   prompt_tokens: 0,
   completion_tokens: 0,
   total_tokens: 0,
+  prompt_tokens_details: { cached_tokens: 0 },
+  completion_tokens_details: { reasoning_tokens: 0 },
 });
 
 export class ChatAccumulator {
@@ -20,52 +22,63 @@ export class ChatAccumulator {
     this.createdAt = createdAt;
 
     this.textAll = '';
-    this.emitted = ''; // 已下发的前缀，用于把累计全文差分出增量
+    this.emitted = ''; // 已下发的正文前缀，用于把累计全文差分出增量
+    this.reasoningAll = '';
+    this.reasoningEmitted = ''; // 已下发的推理前缀
+
     this.usage = EMPTY_USAGE();
     // 本轮上游返回的 function_call，供 Chat Completions 的 tool_calls 使用
     this.toolCalls = [];
-    this.incompleteReason = null;
+    this.finishReason = null;
   }
 
   /**
    * 处理一条上游事件。
-   * @returns {string} 新增的文本增量（无文本时为 ''）
+   * @returns {{content?: string, reasoning?: string}} 新增的正文 / 推理增量
    */
   handle(evt) {
-    if (!evt || typeof evt !== 'object') return '';
+    if (!evt || typeof evt !== 'object') return {};
     const part = evt.part || {};
 
     switch (evt.type) {
       case 'text':
-        return this.#onText(part);
+        return { content: this.#diff(part.text, 'textAll', 'emitted') };
+      case 'reasoning':
+        return { reasoning: this.#diff(part.text, 'reasoningAll', 'reasoningEmitted') };
       case 'tool_call':
         this.#onToolCall(part);
-        return '';
+        return {};
       case 'step_finish':
         this.#onStepFinish(part);
-        return '';
+        return {};
       default:
-        return '';
+        return {};
     }
   }
 
-  #onText(part) {
-    const text = typeof part.text === 'string' ? part.text : '';
-    if (!text) return '';
+  /**
+   * 上游的 text 事件可能是增量，也可能是同一 part 的累计快照，两种都要兼容。
+   * @param {unknown} text
+   * @param {'textAll'|'reasoningAll'} allKey
+   * @param {'emitted'|'reasoningEmitted'} emittedKey
+   */
+  #diff(text, allKey, emittedKey) {
+    if (typeof text !== 'string' || !text) return '';
 
-    // 上游的 text 事件可能是增量，也可能是同一 part 的累计快照，两种都要兼容
+    const emitted = this[emittedKey];
+    const all = this[allKey];
     let delta;
-    if (text.startsWith(this.emitted)) {
-      delta = text.slice(this.emitted.length);
-    } else if (text === this.textAll) {
+    if (text.startsWith(emitted)) {
+      delta = text.slice(emitted.length);
+    } else if (text === all) {
       delta = '';
     } else {
       delta = text; // 内容被改写：整体补发
     }
 
     if (!delta) return '';
-    this.emitted = text;
-    this.textAll += delta;
+    this[emittedKey] = text;
+    this[allKey] += delta;
     return delta;
   }
 
@@ -95,12 +108,17 @@ export class ChatAccumulator {
     this.usage.prompt_tokens = input + cacheRead + cacheWrite;
     this.usage.completion_tokens += output + reasoning;
     this.usage.total_tokens = this.usage.prompt_tokens + this.usage.completion_tokens;
+    this.usage.prompt_tokens_details.cached_tokens = cacheRead;
+    this.usage.completion_tokens_details.reasoning_tokens += reasoning;
 
-    // 上游 reason=length 表示输出被 max_tokens 截断
-    this.incompleteReason = part.reason === 'length' ? 'max_output_tokens' : null;
+    this.finishReason = typeof part.reason === 'string' && part.reason ? part.reason : null;
   }
 
   get text() {
     return this.textAll;
+  }
+
+  get reasoning() {
+    return this.reasoningAll;
   }
 }

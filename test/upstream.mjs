@@ -170,6 +170,41 @@ console.log('');
   check('arguments 保持字符串类型', typeof call?.part?.arguments === 'string');
   check('tool_call 先于 step_finish 下发', events.findIndex((e) => e.type === 'tool_call') < events.findIndex((e) => e.type === 'step_finish'));
   check('finish_reason=tool_calls 透传', r.finishReason === 'tool_calls', r.finishReason);
+
+  const deltas = events.filter((e) => e.type === 'tool_call_delta');
+  check('流式 tool_call_delta 逐片下发', deltas.length === 2, `count=${deltas.length}`);
+  check(
+    'tool_call_delta 保留 index/id/参数分片',
+    deltas[0]?.part?.index === 0 &&
+      deltas[0]?.part?.id === 'call_1' &&
+      deltas[0]?.part?.name === 'get_weather' &&
+      deltas[0]?.part?.arguments === '{"ci' &&
+      deltas[1]?.part?.arguments === 'ty":"SH"}',
+    JSON.stringify(deltas.map((d) => d.part)),
+  );
+}
+
+// ---- reasoning_content 透传 ----
+{
+  mockSse([
+    'data: {"choices":[{"delta":{"reasoning_content":"想"}}]}\n\n',
+    'data: {"choices":[{"delta":{"reasoning_content":"一下"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\n',
+  ]);
+  const events = [];
+  await runUpstream(
+    { messages: [{ role: 'user', content: 'x' }], model: 'speed', timeoutMs: 5000 },
+    { onEvent: (e) => events.push(e) },
+  );
+  const reasoning = events.filter((e) => e.type === 'reasoning').map((e) => e.part.text);
+  check('reasoning_content 逐片下发', reasoning.length === 2 && reasoning[1] === '想一下', JSON.stringify(reasoning));
+}
+
+// ---- finish_reason 不被改写 ----
+{
+  mockSse(['data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}\n\n']);
+  const r = await call();
+  check('finish_reason=content_filter 透传', r.finishReason === 'content_filter', r.finishReason);
 }
 
 {
@@ -210,6 +245,52 @@ console.log('');
   check('无 tools 时不发送 tool_choice', !('tool_choice' in p));
   check('无 tools 时不发送 tools', !('tools' in p));
   delete globalThis.__lastPayload2;
+}
+
+// ---- 生成参数透传 ----
+{
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('heartbeat')) return heartbeat;
+    globalThis.__paramsPayload = JSON.parse(init.body);
+    let i = 0;
+    const sse = ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'];
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/event-stream' },
+      body: {
+        getReader: () => ({
+          read: async () => (i < sse.length ? { done: false, value: Buffer.from(sse[i++], 'utf8') } : { done: true }),
+        }),
+      },
+    };
+  };
+  await runUpstream(
+    {
+      messages: [{ role: 'user', content: 'x' }],
+      model: 'speed',
+      timeoutMs: 5000,
+      maxTokens: 64,
+      stop: ['END'],
+      presencePenalty: 0.5,
+      frequencyPenalty: 0.2,
+      seed: 7,
+      logitBias: { 123: -5 },
+      user: 'u1',
+      responseFormat: { type: 'json_object' },
+    },
+    {},
+  );
+  const p = globalThis.__paramsPayload;
+  check('max_tokens 已透传', p.max_tokens === 64, String(p.max_tokens));
+  check('stop 已透传', Array.isArray(p.stop) && p.stop[0] === 'END', JSON.stringify(p.stop));
+  check('presence_penalty 已透传', p.presence_penalty === 0.5);
+  check('frequency_penalty 已透传', p.frequency_penalty === 0.2);
+  check('seed 已透传', p.seed === 7);
+  check('logit_bias 已透传', p.logit_bias?.['123'] === -5, JSON.stringify(p.logit_bias));
+  check('user 已透传', p.user === 'u1');
+  check('response_format 已透传', p.response_format?.type === 'json_object', JSON.stringify(p.response_format));
+  delete globalThis.__paramsPayload;
 }
 
 // ---- tools 格式归一化（Responses 扁平 vs Chat 嵌套）----

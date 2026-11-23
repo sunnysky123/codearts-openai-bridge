@@ -95,8 +95,6 @@ export const config = {
 
   // ---- 生成参数 ----
   maxTokens: int(process.env.CODEARTS_MAX_TOKENS, 0), // 0 表示不限制，由上游决定
-  // 多轮历史保留的最近条数（不含 system）
-  maxHistoryTurns: int(process.env.BRIDGE_MAX_HISTORY_TURNS, 40),
   timeoutMs: int(process.env.CODEARTS_TIMEOUT_MS, 300000),
   // 上游对同一账号的并发会话有硬上限（实测 3），默认不超过它
   maxConcurrency: int(process.env.BRIDGE_MAX_CONCURRENCY, 3),

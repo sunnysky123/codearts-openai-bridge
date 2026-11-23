@@ -130,6 +130,13 @@ try {
   const text = r.json?.choices?.[0]?.message?.content ?? '';
   if (r.status === 200 && text) ok('Chat 非流式', text.slice(0, 20).replace(/\n/g, ' '));
   else bad('Chat 非流式', r.text.slice(0, 160));
+
+  const u = r.json?.usage;
+  if (u?.prompt_tokens_details && u?.completion_tokens_details) {
+    ok('Chat usage 明细', `cached=${u.prompt_tokens_details.cached_tokens} reasoning=${u.completion_tokens_details.reasoning_tokens}`);
+  } else {
+    bad('Chat usage 明细', JSON.stringify(u));
+  }
 }
 
 // ---- 3. Chat Completions 流式 ----
@@ -182,6 +189,36 @@ try {
   const r = await post('/v1/chat/completions', {}, auth());
   if (r.status === 400 && r.json?.error?.param === 'messages') ok('缺少 messages 返回 400');
   else bad('缺少 messages 返回 400', `HTTP ${r.status}`);
+}
+
+{
+  const r = await post(
+    '/v1/chat/completions',
+    { messages: [{ role: 'user', content: 'hi' }], n: 2 },
+    auth(),
+  );
+  if (r.status === 400 && r.json?.error?.param === 'n') ok('n>1 显式返回 400');
+  else bad('n>1 显式返回 400', `HTTP ${r.status}`);
+}
+
+{
+  const r = await post(
+    '/v1/chat/completions',
+    { messages: [{ role: 'user', content: 'hi' }], logprobs: true },
+    auth(),
+  );
+  if (r.status === 400 && r.json?.error?.param === 'logprobs') ok('logprobs 显式返回 400');
+  else bad('logprobs 显式返回 400', `HTTP ${r.status}`);
+}
+
+{
+  const r = await post(
+    '/v1/chat/completions',
+    { messages: [{ role: 'robot', content: 'hi' }] },
+    auth(),
+  );
+  if (r.status === 400 && r.json?.error?.param === 'messages[0].role') ok('非法 role 返回 400');
+  else bad('非法 role 返回 400', `HTTP ${r.status}`);
 }
 
 {

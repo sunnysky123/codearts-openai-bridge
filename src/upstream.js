@@ -205,6 +205,13 @@ async function runUpstreamInner(options, handlers = {}) {
     temperature,
     maxTokens,
     topP,
+    stop,
+    presencePenalty,
+    frequencyPenalty,
+    seed,
+    logitBias,
+    user,
+    responseFormat,
     tools,
     toolChoice,
     parallelToolCalls,
@@ -223,6 +230,13 @@ async function runUpstreamInner(options, handlers = {}) {
   if (topP != null) payload.top_p = topP;
   if (maxTokens != null) payload.max_tokens = maxTokens;
   else if (config.maxTokens > 0) payload.max_tokens = config.maxTokens;
+  if (stop != null) payload.stop = stop;
+  if (presencePenalty != null) payload.presence_penalty = presencePenalty;
+  if (frequencyPenalty != null) payload.frequency_penalty = frequencyPenalty;
+  if (seed != null) payload.seed = seed;
+  if (logitBias != null) payload.logit_bias = logitBias;
+  if (user != null) payload.user = user;
+  if (responseFormat != null) payload.response_format = responseFormat;
   // 工具定义必须透传，否则模型永远不会返回 tool_calls
   if (Array.isArray(tools) && tools.length > 0) {
     const normalized = normalizeTools(tools);
@@ -380,10 +394,14 @@ async function runUpstreamInner(options, handlers = {}) {
     const delta = choice.delta || {};
     if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
       reasoningAll += delta.reasoning_content;
+      // 传累计全文，ChatAccumulator 会自行算出增量
+      handlers.onEvent?.({
+        type: 'reasoning',
+        part: { type: 'reasoning', text: reasoningAll },
+      });
     }
     if (typeof delta.content === 'string' && delta.content) {
       textAll += delta.content;
-      // 传累计全文，ChatAccumulator 会自行算出增量
       handlers.onEvent?.({
         type: 'text',
         part: { id: 'txt_main', type: 'text', text: textAll },
@@ -393,10 +411,23 @@ async function runUpstreamInner(options, handlers = {}) {
       for (const call of delta.tool_calls) {
         const index = Number.isInteger(call?.index) ? call.index : toolAcc.size;
         const acc = toolAcc.get(index) || { id: '', name: '', arguments: '' };
-        if (call?.id) acc.id = call.id;
-        if (call?.function?.name) acc.name += call.function.name;
-        if (typeof call?.function?.arguments === 'string') acc.arguments += call.function.arguments;
+        const id = typeof call?.id === 'string' && call.id ? call.id : undefined;
+        const name = typeof call?.function?.name === 'string' && call.function.name ? call.function.name : undefined;
+        const args =
+          typeof call?.function?.arguments === 'string' && call.function.arguments
+            ? call.function.arguments
+            : undefined;
+
+        if (id) acc.id = id;
+        if (name) acc.name += name;
+        if (args) acc.arguments += args;
         toolAcc.set(index, acc);
+
+        // 立即下发分片，让客户端可以按 OpenAI 的 tool_calls 增量语义消费
+        handlers.onEvent?.({
+          type: 'tool_call_delta',
+          part: { index, id, name, arguments: args },
+        });
       }
     }
     if (choice.finish_reason) finishReason = choice.finish_reason;
@@ -449,7 +480,7 @@ async function runUpstreamInner(options, handlers = {}) {
   const promptTokens = Number(usage?.prompt_tokens) || 0;
   const cachedTokens = Number(usage?.prompt_tokens_details?.cached_tokens) || 0;
 
-  // 工具调用必须在 step_finish 之前下发，否则 builder 收尾后就无法再追加 item
+  // 工具调用聚合结果必须在 step_finish 之前下发，供非流式响应汇总
   for (const [, acc] of [...toolAcc.entries()].sort((a, b) => a[0] - b[0])) {
     if (!acc.name) continue;
     handlers.onEvent?.({
@@ -468,7 +499,8 @@ async function runUpstreamInner(options, handlers = {}) {
     type: 'step_finish',
     part: {
       type: 'step-finish',
-      reason: finishReason === 'length' ? 'length' : 'stop',
+      // 原始 finish_reason 透传，交给 ChatAccumulator / 路由决定最终映射
+      reason: finishReason || 'stop',
       tokens: {
         input: Math.max(0, promptTokens - cachedTokens),
         output: Math.max(0, completionTokens - reasoningTokens),

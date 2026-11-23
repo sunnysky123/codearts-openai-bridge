@@ -159,8 +159,8 @@ const server = http.createServer(async (req, res) => {
         {
           error: {
             message: err?.message || 'internal error',
-            type: status >= 500 ? 'api_error' : 'invalid_request_error',
-            param: null,
+            type: err?.type || (status >= 500 ? 'api_error' : 'invalid_request_error'),
+            param: err?.param ?? null,
             code: err?.tooLarge ? 'request_too_large' : null,
           },
         },
