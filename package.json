@@ -15,6 +15,7 @@
     "start": "node scripts/start.js",
     "doctor": "node scripts/doctor.js",
     "dev": "node --watch src/server.js",
+    "checkin": "node scripts/checkin.js",
     "smoke": "node test/smoke.mjs",
     "test": "node test/unit.mjs && node test/upstream.mjs && node test/route.mjs",
     "test:sdk": "node test/sdk-compat.mjs"

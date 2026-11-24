@@ -47,6 +47,21 @@ npm start
 
 启动前会校验 AK/SK 与 `BRIDGE_API_KEY`，缺失时打印指引并退出（退出码 1），不会静默启动。
 
+### 每日签到
+
+```bash
+npm run checkin
+```
+
+领取华为云 CodeArts 的「每日签到」类活动积分。使用与对话相同的 AK/SK 签名调用上游活动接口（`/v1/ops/delivery` → `claim` → `confirm`）：
+
+- 上游活动 ID 会随运营更换（早期 ID 1 已失效），因此完全按上游返回活动标题中的「每日签到」识别，不硬编码任何活动 ID
+- 只领取每日签到活动，**不参与新用户注册、学生认证、邀请等其他活动**（即使标题含「签到」但带「新用户/注册/认证」等词也排除）
+- 资格、金额、每日刷新均以上游返回为准：可领取时先 `claim` 再 `confirm`；已领取未确认只补 `confirm`，不会重复领取
+- 已完成、无资格或暂不可领取会在输出中说明；全部处理完毕退出码为 0，存在失败项为 1
+
+可配合系统计划任务（cron / 任务计划程序）每天执行一次。
+
 ## 接口
 
 Base URL 是 `http://<host>:<BRIDGE_PORT>/v1`，**`/v1` 必须带上**。
@@ -218,11 +233,13 @@ BRIDGE_URL=http://127.0.0.1:8787 BRIDGE_API_KEY=xxx npm run test:sdk
 │   ├── messages.js          客户端 messages 规整（完全信任、不做裁剪）
 │   ├── chat-builder.js      上游事件 → 文本 / 用量 / tool_calls
 │   ├── auth.js              入站 Bearer 鉴权（常量时间比较）
+│   ├── checkin.js           每日签到（活动积分 delivery/claim/confirm）
 │   ├── config.js            配置与模型解析
 │   ├── util.js              SSE、日志、并发信号量
 │   └── routes/chat.js       /v1/chat/completions
 ├── scripts/
 │   ├── start.js             启动入口（含环境校验）
+│   ├── checkin.js           签到入口（npm run checkin）
 │   ├── doctor.js            自检（DNS、端口、真实调用）
 │   └── ansi.js              终端着色（start / doctor 共用）
 └── test/

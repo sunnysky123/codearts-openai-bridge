@@ -5,6 +5,9 @@ import { ChatAccumulator } from '../src/chat-builder.js';
 import { normalizeChatMessages } from '../src/messages.js';
 import { authenticate } from '../src/auth.js';
 import { resolveModel, modelIds, config } from '../src/config.js';
+import { checkin, isDailyCheckinCampaign } from '../src/checkin.js';
+
+const realFetch = globalThis.fetch;
 
 let pass = 0;
 let fail = 0;
@@ -229,6 +232,137 @@ console.log('');
   check('resolveModel 未知模型回落默认', resolveModel('gpt-4o') === config.defaultModel);
   check('resolveModel 未来模型透传', resolveModel('glm-9.9') === 'glm-9.9');
 }
+
+// ---- checkin：每日签到领取 ----
+{
+  const calls = [];
+  const jsonRes = (data) => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => 'application/json' },
+    text: async () => JSON.stringify({ code: 0, message: 'ok', data }),
+  });
+  const campaigns = [
+    { campaignId: 34, title: '每日签到领100积分', status: 'ELIGIBLE', claimable: true, benefitUnit: 'CREDIT', benefitAmount: 100, pendingTotalAmount: 100, extra: { startTime: '2026-01-01T00:00:00Z', endTime: '2099-01-01T00:00:00Z' } },
+    { campaignId: 4, title: '新用户注册送 4000 积分', status: 'ELIGIBLE', claimable: true, benefitUnit: 'CREDIT', benefitAmount: 4000, pendingTotalAmount: 4000, extra: { startTime: '2026-01-01T00:00:00Z', endTime: '2099-01-01T00:00:00Z' } },
+    { campaignId: 2, title: '学生认证领积分', status: 'ELIGIBLE', claimable: true, benefitUnit: 'CREDIT', benefitAmount: 4000, extra: {} },
+  ];
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    calls.push({ method: init.method, path: new URL(u, 'https://x').pathname, body: init.body ? JSON.parse(init.body) : null });
+    if (u.includes('/v1/ops/delivery')) return jsonRes({ items: campaigns });
+    return jsonRes({});
+  };
+
+  const r = await checkin();
+  check('签到返回 ok', r.ok === true, r.message);
+  check('签到只处理每日签到活动 34', r.campaigns.length === 1 && r.campaigns[0].campaignId === 34, JSON.stringify(r.campaigns.map((c) => c.campaignId)));
+  check('新用户注册活动 4 不参与领取', !r.campaigns.some((c) => c.campaignId === 4) && !calls.some((c) => c.body?.campaignId === 4), JSON.stringify(calls));
+  check('签到积分仅计每日签到', r.credits === 100, String(r.credits));
+  check('ELIGIBLE 先 claim 后 confirm', calls.some((c) => c.path === '/v1/ops/claim' && c.body.campaignId === 34) && calls.some((c) => c.path === '/v1/ops/confirm' && c.body.campaignId === 34), JSON.stringify(calls));
+  check('claim 携带 channel=IDE 与幂等键', calls.find((c) => c.path === '/v1/ops/claim')?.body.channel === 'IDE' && /^claim_34_\d+$/.test(calls.find((c) => c.path === '/v1/ops/claim')?.body.idempotentKey || ''), JSON.stringify(calls.find((c) => c.path === '/v1/ops/claim')?.body));
+  check('领取后状态为 CONFIRMED', r.campaigns.every((c) => c.status === 'CONFIRMED'), JSON.stringify(r.campaigns.map((c) => c.status)));
+}
+
+{
+  // 已领取（CLAIMED）只补 confirm，不重复 claim
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    calls.push({ path: new URL(u, 'https://x').pathname });
+    if (u.includes('/v1/ops/delivery')) {
+      return {
+        ok: true, status: 200, headers: { get: () => 'application/json' },
+        text: async () => JSON.stringify({ code: 0, data: { items: [{ campaignId: 34, title: '每日签到领100积分', status: 'CLAIMED', benefitUnit: 'CREDIT', benefitAmount: 100, extra: {} }] } }),
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 0, data: {} }) };
+  };
+  const r = await checkin();
+  check('CLAIMED 不再重复领取', calls.filter((c) => c.path === '/v1/ops/claim').length === 0, JSON.stringify(calls));
+  check('CLAIMED 仍会补确认', calls.some((c) => c.path === '/v1/ops/confirm'), JSON.stringify(calls));
+  check('CLAIMED 补确认不计积分', r.credits === 0, String(r.credits));
+}
+
+{
+  // CONFIRMED / CONSUMED 已完成；活动查询失败收敛到 ok=false
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/v1/ops/delivery')) {
+      return {
+        ok: true, status: 200, headers: { get: () => 'application/json' },
+        text: async () => JSON.stringify({ code: 0, data: { items: [{ campaignId: 34, title: '每日签到领100积分', status: 'CONFIRMED', benefitUnit: 'CREDIT', benefitAmount: 100, extra: {} }] } }),
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 0, data: {} }) };
+  };
+  const r = await checkin();
+  check('CONFIRMED 视为已领取', r.campaigns[0]?.message === '已领取', r.campaigns[0]?.message);
+
+  globalThis.fetch = async () => ({ ok: false, status: 503, statusText: 'Service Unavailable', headers: { get: () => 'application/json' }, text: async () => '' });
+  const r2 = await checkin();
+  check('活动接口故障时签到判失败', r2.ok === false && r2.message.includes('503'), r2.message);
+
+  // 业务 code != 0 也必须判失败（HTTP 200 包装的错误）
+  globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 123, message: '活动服务暂不可用' }) });
+  const r3 = await checkin();
+  check('业务 code 非 0 判失败', r3.ok === false && r3.message.includes('123'), r3.message);
+}
+
+{
+  // 识别规则：完全依据上游返回的活动标题，不硬编码任何活动 ID
+  check('按标题识别当前每日签到活动 34', isDailyCheckinCampaign({ campaignId: 34, title: '每日签到领100积分' }));
+  check('按标题识别赛事每日签到活动 40', isDailyCheckinCampaign({ campaignId: 40, title: 'Skill创新赛每日签到礼' }));
+  check('ID 1 失效后不再兜底识别', isDailyCheckinCampaign({ campaignId: 1, title: '积分活动' }) === false);
+  check('标题含「每日签到」仍按签到识别（与 ID 无关）', isDailyCheckinCampaign({ campaignId: 999, title: '每日签到领积分' }));
+  check('排除新用户注册活动', isDailyCheckinCampaign({ campaignId: 4, title: '新用户注册送 4000 积分' }) === false);
+  check('标题含签到但带「新用户」仍被排除', isDailyCheckinCampaign({ campaignId: 4, title: '新用户每日签到礼' }) === false);
+  check('标题含签到但带「认证/邀请/抽取」被排除', isDailyCheckinCampaign({ title: '学生认证每日签到礼' }) === false && isDailyCheckinCampaign({ title: '邀请每日签到礼' }) === false);
+  check('排除学生认证 / 邀请 / 其它非签到活动', isDailyCheckinCampaign({ campaignId: 2, title: '学生认证领积分' }) === false && isDailyCheckinCampaign({ campaignId: 58, title: '提交作品抽取咖啡券' }) === false);
+  check('脏数据不误判', isDailyCheckinCampaign(null) === false && isDailyCheckinCampaign({}) === false);
+}
+
+{
+  // 未获得资格的每日签到仍处理结果；新用户注册与其它活动一律忽略
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    calls.push({ path: new URL(u, 'https://x').pathname, body: init.body ? JSON.parse(init.body) : null });
+    if (u.includes('/v1/ops/delivery')) {
+      return {
+        ok: true, status: 200, headers: { get: () => 'application/json' },
+        text: async () => JSON.stringify({ code: 0, data: { items: [
+          { campaignId: 4, title: '新用户注册送积分', status: 'ELIGIBLE', claimable: true, benefitUnit: 'CREDIT', benefitAmount: 4000, extra: {} },
+          { campaignId: 5, title: '邀请活动', status: 'ELIGIBLE', claimable: true, benefitUnit: 'CREDIT', benefitAmount: 500, extra: {} },
+          { campaignId: 34, title: '每日签到领100积分', status: '', benefitUnit: '', benefitAmount: 100, extra: {} },
+        ] } }),
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 0, data: {} }) };
+  };
+  const r = await checkin();
+  check('仅每日签到活动进入领取流程', r.campaigns.length === 1 && r.campaigns[0].title === '每日签到领100积分', JSON.stringify(r.campaigns));
+  check('其它活动不产生领取请求', calls.filter((c) => c.path === '/v1/ops/claim' || c.path === '/v1/ops/confirm').length === 0, JSON.stringify(calls));
+  check('无资格状态标记 ok=true', r.ok === true && r.campaigns[0].message === '未获得活动资格', r.campaigns[0]?.message);
+}
+
+{
+  // 非 CREDIT 单位的每日签到活动被跳过
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/v1/ops/delivery')) {
+      return {
+        ok: true, status: 200, headers: { get: () => 'application/json' },
+        text: async () => JSON.stringify({ code: 0, data: { items: [
+          { campaignId: 34, title: '每日签到流量包', status: 'ELIGIBLE', claimable: true, benefitUnit: 'TRAFFIC', benefitAmount: 10, extra: {} },
+        ] } }),
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 0, data: {} }) };
+  };
+  const r = await checkin();
+  check('非 CREDIT 单位被跳过', r.campaigns.length === 0 && r.message === '无可领取的签到活动', JSON.stringify(r));
+}
+
+globalThis.fetch = realFetch;
 
 console.log('');
 console.log(`  通过 ${pass} 项，失败 ${fail} 项`);
