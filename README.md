@@ -100,7 +100,7 @@ console.log(r.choices[0].message.content);
 
 ### 支持的模型
 
-`speed`（智速模式，默认）、`glm-5.2`、`glm-5.3`、`glm-5.3-flash`、`deepseek-v4.1-flash`、`deepseek-v4.1-flash-1017`、`kimi-k3`、`kimi-k3.1-pro`、`openpangu-2.0-flash`、`openpangu-2.0-pro`、`openpangu-2.1-pro`。
+`deepseek-v4.1-flash-1017`（默认）、`speed`（智速模式）、`glm-5.2`、`glm-5.3`、`glm-5.3-flash`、`deepseek-v4.1-flash`、`kimi-k3`、`kimi-k3.1-pro`、`openpangu-2.0-flash`、`openpangu-2.0-pro`、`openpangu-2.1-pro`。
 
 模型名大小写不敏感，`huaweicloud-maas/glm-5.3` 这种带前缀的写法也认。传 `gpt-4o` 这类未知名字会回落到默认模型，保证任意客户端开箱可用。
 
@@ -140,13 +140,14 @@ BRIDGE_HOST=0.0.0.0 BRIDGE_PORT=8080 npm start
 | `BRIDGE_API_KEY` | — | **必填**，入站 Bearer token，逗号分隔可配多个 |
 | `BRIDGE_PORT` | `8787` | 监听端口，`0` 为随机 |
 | `BRIDGE_HOST` | `127.0.0.1` | 监听地址，对外服务用 `0.0.0.0` |
-| `CODEARTS_DEFAULT_MODEL` | `speed` | 默认模型 |
+| `CODEARTS_DEFAULT_MODEL` | `deepseek-v4.1-flash-1017` | 默认模型 |
 | `CODEARTS_MODELS` | 内置 11 个 | 可选模型列表 |
 | `CODEARTS_TIMEOUT_MS` | `300000` | 单次请求超时 |
 | `BRIDGE_MAX_CONCURRENCY` | `3` | 并发上限（受上游会话数限制） |
 | `CODEARTS_MAX_TOKENS` | `0` | 最大输出 token，0 不限 |
 | `BRIDGE_LOG_LEVEL` | `info` | debug / info / warn / error |
 | `BRIDGE_ALLOW_NO_AUTH` | 关闭 | 置 `1` 允许无 token 访问，仅本地调试 |
+| `BRIDGE_VISION_PASSTHROUGH` | 关闭 | 置 `1` 后图片分片原样透传（需上游模型支持视觉） |
 
 上游地址可用 `CODEARTS_API_HOST` / `CODEARTS_API_PATH` 覆盖，换区域时改这里。
 
@@ -208,6 +209,7 @@ user-session-id: <刚用完的会话>
 - **`usage` 明细**：返回 `prompt_tokens_details.cached_tokens` 与 `completion_tokens_details.reasoning_tokens`
 - **`reasoning_content`**：上游返回的推理内容会以 `message.reasoning_content`（非流式）和 `delta.reasoning_content`（流式）透传
 - **`tools` 格式自动归一化**：上游只接受 Chat Completions 的嵌套结构 `{type:'function', function:{name,...}}`。兼容部分客户端使用的扁平写法 `{type:'function', name, ...}`；缺少 `name` 或 `function` 为空的项会被丢弃（否则上游报 `Tool function cannot empty`）；`web_search_preview` 等内置工具原样透传
+- **视觉能力**：上游本身就是标准 OpenAI 协议，`content` 支持 `image_url` 分片，桥接只是默认把它压成了文本。置 `BRIDGE_VISION_PASSTHROUGH=1` 后：`image_url`（`string` 或 `{url, detail}`）原样透传，Responses 风格 `input_image` 改写成 `{type:'image_url', image_url:{url}}`（只有 `file_id` 的仍降级为占位文本），不含图片的消息仍收敛为纯文本；`assistant` / `tool` 消息始终走文本。是否真的能看图取决于所选上游模型
 
 ---
 
@@ -253,7 +255,7 @@ BRIDGE_URL=http://127.0.0.1:8787 BRIDGE_API_KEY=xxx npm run test:sdk
 ## 已知限制
 
 - **没有服务端工具执行**：桥接会把客户端的 `tools` / `tool_choice` / `parallel_tool_calls` 原样转发给上游，并正确回传 `tool_calls`。但**工具本身由客户端执行**——桥接不做文件读写或命令执行。历史消息里的 `tool_calls` / `tool` 结果会以结构化形式透传
-- **不支持图片**：`image_url` / `input_image` 等分片会降级为 `[image omitted: ...]` 文本占位符
+- **图片默认降级**：`image_url` / `input_image` 分片默认会被压成 `[image omitted: ...]` 文本占位符。设置 `BRIDGE_VISION_PASSTHROUGH=1` 后分片会原样透传（`input_image` 会被改写成 Chat Completions 的 `image_url` 结构），此时需确保所选上游模型支持视觉，否则上游会报错
 - **不支持 `n > 1` 和 `logprobs`**：显式返回 400，而不是静默只返回一条或不返回 logprobs
 - **鉴权只有 Bearer**：没有限流和配额，对公网提供服务建议前面套一层反向代理做 TLS 和限流
 - **无状态**：多轮历史完全由客户端通过 `messages` 携带，桥接不保存会话，也不做历史裁剪

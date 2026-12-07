@@ -128,27 +128,65 @@ console.log('');
   check('缺省 tool_call id 自动补齐', typeof out[0]?.tool_calls?.[0]?.id === 'string');
 }
 
-// ---- messages：图片占位与文本拼接 ----
+// ---- messages：图片占位与文本拼接（强制关闭视觉透传，避免受 .env 影响）----
 {
-  const out = normalizeChatMessages([
-    {
-      role: 'user',
-      content: [
-        { type: 'text', text: '看图' },
-        { type: 'image_url', image_url: { url: 'https://x/y.png' } },
-      ],
-    },
-  ]);
-  check('image_url 降级为占位符', out[0]?.content === '看图[image omitted: https://x/y.png]', out[0]?.content);
+  const prev = config.visionPassthrough;
+  config.visionPassthrough = false;
+  try {
+    const out = normalizeChatMessages([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '看图' },
+          { type: 'image_url', image_url: { url: 'https://x/y.png' } },
+        ],
+      },
+    ]);
+    check('image_url 降级为占位符', out[0]?.content === '看图[image omitted: https://x/y.png]', out[0]?.content);
+  } finally {
+    config.visionPassthrough = prev;
+  }
 }
 
 {
-  const out = normalizeChatMessages([
-    { role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }] },
-    { role: 'user', content: [{ type: 'input_image', image_url: 'https://x/z.png' }] },
-  ]);
-  check('多文本分片直接拼接', out[0]?.content === 'ab', out[0]?.content);
-  check('input_image 同样有占位符', out[1]?.content === '[image omitted: https://x/z.png]', out[1]?.content);
+  const prev = config.visionPassthrough;
+  config.visionPassthrough = false;
+  try {
+    const out = normalizeChatMessages([
+      { role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }] },
+      { role: 'user', content: [{ type: 'input_image', image_url: 'https://x/z.png' }] },
+    ]);
+    check('多文本分片直接拼接', out[0]?.content === 'ab', out[0]?.content);
+    check('input_image 同样有占位符', out[1]?.content === '[image omitted: https://x/z.png]', out[1]?.content);
+  } finally {
+    config.visionPassthrough = prev;
+  }
+}
+
+// ---- messages：BRIDGE_VISION_PASSTHROUGH 打开后保留图片分片 ----
+{
+  const prev = config.visionPassthrough;
+  config.visionPassthrough = true;
+  try {
+    const out = normalizeChatMessages([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '这张图是什么' },
+          { type: 'image_url', image_url: { url: 'https://x/y.png', detail: 'high' } },
+        ],
+      },
+      { role: 'user', content: [{ type: 'input_image', image_url: 'https://x/z.png' }] },
+      { role: 'user', content: [{ type: 'text', text: '纯文本分片' }] },
+    ]);
+    const parts = out[0]?.content;
+    check('image_url 分片原样保留', Array.isArray(parts) && parts[1]?.type === 'image_url', JSON.stringify(parts));
+    check('image_url 的 url/detail 保留', parts?.[1]?.image_url?.url === 'https://x/y.png' && parts?.[1]?.image_url?.detail === 'high', JSON.stringify(parts?.[1]));
+    check('input_image 转成 image_url 结构', out[1]?.content?.[0]?.type === 'image_url' && out[1].content[0].image_url.url === 'https://x/z.png', JSON.stringify(out[1]));
+    check('无图片的分片仍收敛为文本', out[2]?.content === '纯文本分片', JSON.stringify(out[2]));
+  } finally {
+    config.visionPassthrough = prev;
+  }
 }
 
 // ---- messages：完全信任客户端，不裁剪、不丢消息 ----

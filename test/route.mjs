@@ -173,6 +173,39 @@ console.log('');
   check('response_format 已透传', lastPayload.response_format?.type === 'json_object', JSON.stringify(lastPayload.response_format));
 }
 
+// ---- 视觉透传：开关打开后图片分片到达上游 ----
+{
+  const prev = config.visionPassthrough;
+  config.visionPassthrough = true;
+  try {
+    const res = await realFetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '图里是什么' },
+              { type: 'image_url', image_url: { url: 'https://x/y.png' } },
+            ],
+          },
+        ],
+        stream: true,
+      }),
+    });
+    await readSse(res);
+    const content = lastPayload?.messages?.[0]?.content;
+    check(
+      'image_url 分片透传到上游',
+      Array.isArray(content) && content[1]?.type === 'image_url' && content[1]?.image_url?.url === 'https://x/y.png',
+      JSON.stringify(content),
+    );
+  } finally {
+    config.visionPassthrough = prev;
+  }
+}
+
 // ---- 非流式 ----
 {
   const res = await realFetch(`${base}/v1/chat/completions`, {

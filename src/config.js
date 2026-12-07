@@ -89,9 +89,14 @@ export const config = {
   pluginVersion: process.env.CODEARTS_PLUGIN_VERSION || '26.11.11',
 
   // ---- 模型 ----
-  defaultModel: process.env.CODEARTS_DEFAULT_MODEL || 'speed',
+  defaultModel: process.env.CODEARTS_DEFAULT_MODEL || 'deepseek-v4.1-flash-1017',
   models: envModels.length ? envModels : DEFAULT_MODELS,
   modelDisplayName: { speed: '智速模式' },
+
+  // ---- 多模态 ----
+  // 关闭时把 image_url / input_image 压成 [image omitted: ...] 文本；开启后原样透传分片结构。
+  // 默认关闭：上游模型是否支持视觉取决于具体模型，透传给不支持视觉的上游会被拒。
+  visionPassthrough: bool(process.env.BRIDGE_VISION_PASSTHROUGH, false),
 
   // ---- 生成参数 ----
   maxTokens: int(process.env.CODEARTS_MAX_TOKENS, 0), // 0 表示不限制，由上游决定

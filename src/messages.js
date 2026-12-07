@@ -2,6 +2,7 @@
 //
 // 原则：完全信任客户端传入的消息——不裁剪历史、不重排、不丢弃有效消息。
 // 只做必要的格式收敛：content 分片抽成文本，tool_calls 结构校验，旧版 function 消息转文本。
+import { config } from './config.js';
 import { genId } from './util.js';
 
 const ROLE_MAP = {
@@ -75,6 +76,66 @@ export function extractText(content) {
   return String(content);
 }
 
+/**
+ * 把图片分片统一成 Chat Completions 的 { type:'image_url', image_url:{ url, detail? } }。
+ * 兼容 image_url（string 或 {url,detail}）与 Responses 风格的 input_image。
+ * 只有 file_id 没有 url 时无法转换，返回 null 交给调用方降级。
+ */
+function toVisionPart(part) {
+  const src = part.image_url ?? part;
+  let url = null;
+  if (typeof src === 'string') url = src;
+  else if (src && typeof src === 'object' && typeof src.url === 'string') url = src.url;
+
+  if (!url) return null;
+
+  const imageUrl = { url };
+  const detail = (typeof src === 'object' && src?.detail) ?? part.detail;
+  if (typeof detail === 'string' && detail) imageUrl.detail = detail;
+  return { type: 'image_url', image_url: imageUrl };
+}
+
+/**
+ * 保留 content 分片结构（用于视觉透传）。返回是否含图片，
+ * 调用方据此决定是走分片还是退回纯文本。
+ */
+export function normalizeVisionParts(content) {
+  const parts = [];
+  let hasImage = false;
+
+  for (const part of content) {
+    if (part == null) continue;
+    if (typeof part === 'string') {
+      if (part) parts.push({ type: 'text', text: part });
+      continue;
+    }
+
+    switch (part.type) {
+      case 'text':
+      case 'input_text':
+      case 'output_text': {
+        const text = part.text ?? '';
+        if (text) parts.push({ type: 'text', text });
+        break;
+      }
+      case 'image_url':
+      case 'input_image': {
+        hasImage = true;
+        const image = toVisionPart(part);
+        if (image) parts.push(image);
+        else parts.push({ type: 'text', text: `[image omitted: ${part.file_id || 'unknown'}]` });
+        break;
+      }
+      default: {
+        const text = extractText([part]);
+        if (text) parts.push({ type: 'text', text });
+      }
+    }
+  }
+
+  return { parts, hasImage };
+}
+
 /** 把 assistant.tool_calls 收敛成合法结构，缺失的 id 补齐，arguments 统一为字符串 */
 function normalizeToolCalls(raw, msgIndex) {
   if (!Array.isArray(raw)) return [];
@@ -140,7 +201,18 @@ export function normalizeChatMessages(raw) {
       );
     }
 
-    const content = typeof m.content === 'string' ? m.content : extractText(m.content);
+    let content = typeof m.content === 'string' ? m.content : extractText(m.content);
+
+    // 视觉透传：保留 image_url 分片结构（而非压成文本占位），仅在开关打开且确实含图片时生效
+    if (
+      config.visionPassthrough &&
+      Array.isArray(m.content) &&
+      role !== 'assistant' &&
+      role !== 'tool'
+    ) {
+      const { parts, hasImage } = normalizeVisionParts(m.content);
+      if (hasImage) content = parts;
+    }
 
     if (role === 'assistant') {
       const toolCalls = normalizeToolCalls(m.tool_calls, i);
